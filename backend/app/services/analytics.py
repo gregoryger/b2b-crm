@@ -30,7 +30,6 @@ from app.models import (
     Task,
     User,
 )
-from app.services.common import get_setting
 from app.services.currencies import currency_rates as _rates, to_rubles as _rub
 
 MONTHS_RU = ["янв", "фев", "мар", "апр", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]

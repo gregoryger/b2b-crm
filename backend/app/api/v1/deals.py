@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, defaultload, noload
 
-from app.api.deps import get_current_user, require
+from app.api.deps import require
 from app.core.permissions import has_perm
 from app.db.base import utcnow
 from app.db.session import get_db

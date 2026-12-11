@@ -1,5 +1,7 @@
 # B2B CRM
 
+[![CI](https://github.com/gregoryger/b2b-crm/actions/workflows/ci.yml/badge.svg)](https://github.com/gregoryger/b2b-crm/actions/workflows/ci.yml)
+
 CRM-система для управления продажами корпоративным клиентам: лиды, клиентская база, воронка сделок,
 коммерческие предложения, счета и оплаты, задачи и напоминания, аналитика. Разработана по техническому
 заданию «Разработка собственной CRM-системы (B2B)», версия 1.0.
@@ -100,3 +102,15 @@ cd frontend && npm ci && npx vite build                                 # nginx 
 ```bash
 docker compose run --rm backend sh -c "pip install --user -q pytest && python -m pytest -q"
 ```
+
+Линтер: `docker compose run --rm backend sh -c "pip install --user -q ruff && ruff check ."`
+
+### CI
+
+На каждый pull request и push в `main` GitHub Actions (`.github/workflows/ci.yml`) запускает:
+
+- **backend** — линтер `ruff`, миграции (применение, `alembic check`, откат до нуля и повторное применение)
+  и тесты API на PostgreSQL 16 и Redis 7;
+- **frontend** — проверку типов TypeScript и сборку;
+- **docker** — `docker compose config`, сборку образов backend и frontend, импорт приложения в образе и
+  `nginx -t` для конфигурации интерфейса.
