@@ -130,5 +130,9 @@ def health():
         status["redis"] = "ok" if r is not None and r.ping() else "error"
     except Exception:
         status["redis"] = "error"
+    from app.core import security
+
+    # Ошибки расшифровки — признак неверного FIELD_ENCRYPTION_KEY (данные не потеряны, но не читаются)
+    status["encryption"] = "ok" if security.decrypt_failures == 0 else f"error: {security.decrypt_failures}"
     code = 200 if status["database"] == "ok" else 503
     return JSONResponse(status, status_code=code)

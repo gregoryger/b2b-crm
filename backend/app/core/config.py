@@ -32,7 +32,8 @@ class Settings(BaseSettings):
     ENV: str = "dev"
     # Значения по умолчанию — только для разработки и тестов; в продуктиве задаются в .env
     SECRET_KEY: str = DEV_SECRET_KEY
-    # Ключ Fernet (32 байта base64) для шифрования телефонов в БД
+    # Ключ Fernet (32 байта base64) для шифрования телефонов в БД. Для смены ключа укажите через запятую
+    # «новый,старый» и выполните `python -m app.reencrypt_fields`; после этого старый ключ можно убрать
     FIELD_ENCRYPTION_KEY: str = DEV_FIELD_KEY
     # Ключ «слепого индекса» для поиска по телефонам. Не задан — используется SECRET_KEY (совместимость
     # со старыми установками). Задайте отдельный ключ и выполните `python -m app.rehash_phones`,
@@ -51,6 +52,8 @@ class Settings(BaseSettings):
     REFRESH_COOKIE_SECURE: bool | None = None
     RATE_LIMIT_PER_MINUTE: int = 100
     LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
+    # Число процессов uvicorn (используется и в Dockerfile); нужно для запасного лимита без Redis
+    WEB_WORKERS: int = 1
 
     # Список через запятую: http://a.ru,http://b.ru
     CORS_ORIGINS: Annotated[list[str], NoDecode] = ["http://localhost:5173", "http://localhost:8080"]
@@ -102,7 +105,8 @@ class Settings(BaseSettings):
         errors = []
         if is_weak_secret(self.SECRET_KEY, MIN_SECRET_LENGTH):
             errors.append(f"SECRET_KEY (случайная строка не короче {MIN_SECRET_LENGTH} символов)")
-        if self.FIELD_ENCRYPTION_KEY == DEV_FIELD_KEY or not _is_fernet_key(self.FIELD_ENCRYPTION_KEY):
+        if DEV_FIELD_KEY in self.field_encryption_keys or not self.field_encryption_keys or not all(
+                _is_fernet_key(k) for k in self.field_encryption_keys):
             errors.append("FIELD_ENCRYPTION_KEY (ключ Fernet)")
         if self.BLIND_INDEX_KEY and is_weak_secret(self.BLIND_INDEX_KEY, MIN_SECRET_LENGTH):
             errors.append(f"BLIND_INDEX_KEY (случайная строка не короче {MIN_SECRET_LENGTH} символов)")
@@ -111,6 +115,11 @@ class Settings(BaseSettings):
         if errors:
             raise ValueError("В продуктиве задайте собственные значения в .env: " + "; ".join(errors))
         return self
+
+    @property
+    def field_encryption_keys(self) -> list[str]:
+        """Первый ключ шифрует, остальные — только расшифровывают (ротация ключа)."""
+        return [k.strip() for k in self.FIELD_ENCRYPTION_KEY.split(",") if k.strip()]
 
     @property
     def is_production(self) -> bool:

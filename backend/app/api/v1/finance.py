@@ -6,7 +6,7 @@ from xml.etree import ElementTree as ET
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require
@@ -25,7 +25,7 @@ from app.schemas.documents import (
     PaymentIn,
 )
 from app.services import access
-from app.services.common import get_setting, next_number, paginate
+from app.services.common import contains, get_setting, next_number, paginate
 from app.services.documents import act_pdf, invoice_pdf
 from app.services.journal import audit, log_activity
 from app.services.currencies import currency_rates, to_rubles
@@ -61,9 +61,8 @@ def list_invoices(
 ):
     stmt = access.scope_invoices(select(Invoice), user)
     if q:
-        like = f"%{q.lower()}%"
-        stmt = stmt.where(or_(func.lower(Invoice.number).like(like),
-                              Invoice.company_id.in_(select(Company.id).where(func.lower(Company.name).like(like)))))
+        stmt = stmt.where(or_(contains(Invoice.number, q),
+                              Invoice.company_id.in_(select(Company.id).where(contains(Company.name, q)))))
     if status:
         stmt = stmt.where(Invoice.status.in_(status))
     if overdue:

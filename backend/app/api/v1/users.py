@@ -10,6 +10,7 @@ from app.db.session import get_db
 from app.models import Notification, RefreshToken, User
 from app.schemas.common import UserRef
 from app.schemas.users import NotificationOut, UserCreate, UserOut, UserUpdate
+from app.services.common import contains
 from app.services.journal import audit
 from app.services.notify import enqueue
 
@@ -37,8 +38,7 @@ def list_users(q: str | None = None, role: str | None = None, is_active: bool | 
                user: User = Depends(require("users.manage")), db: Session = Depends(get_db)):
     stmt = select(User).order_by(User.is_active.desc(), User.full_name)
     if q:
-        like = f"%{q.lower()}%"
-        stmt = stmt.where(or_(func.lower(User.full_name).like(like), func.lower(User.email).like(like)))
+        stmt = stmt.where(or_(contains(User.full_name, q), contains(User.email, q)))
     if role:
         stmt = stmt.where(User.role == role)
     if is_active is not None:

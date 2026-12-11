@@ -12,6 +12,7 @@ from app.models.documents import (
     ReportSchedule,
 )
 from app.models.reference import CustomField, DictionaryItem, MarketingSpend, PipelineStage, Product, SystemSetting
+from app.models.search import TRGM_INDEXES  # noqa: F401 — регистрирует trigram-индексы в metadata
 from app.models.user import ApiKey, Notification, RefreshToken, User
 
 __all__ = [

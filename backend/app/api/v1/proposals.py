@@ -4,7 +4,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require
@@ -25,7 +25,7 @@ from app.schemas.documents import (
     TemplateOut,
 )
 from app.services import access
-from app.services.common import next_number, paginate
+from app.services.common import contains, next_number, paginate
 from app.services.documents import VARIABLES, proposal_pdf
 from app.services.journal import audit, log_activity
 from app.services.mailer import text_to_html, tracking_pixel
@@ -118,9 +118,8 @@ def list_proposals(
 ):
     stmt = access.scope_proposals(select(Proposal), user)
     if q:
-        like = f"%{q.lower()}%"
-        stmt = stmt.where(or_(func.lower(Proposal.title).like(like), func.lower(Proposal.number).like(like),
-                              Proposal.company_id.in_(select(Company.id).where(func.lower(Company.name).like(like)))))
+        stmt = stmt.where(or_(contains(Proposal.title, q), contains(Proposal.number, q),
+                              Proposal.company_id.in_(select(Company.id).where(contains(Company.name, q)))))
     if status:
         stmt = stmt.where(Proposal.status.in_(status))
     if deal_id:

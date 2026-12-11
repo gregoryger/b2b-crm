@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import logging
 import re
 import secrets
 import uuid
@@ -8,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import bcrypt
 import jwt
 import pyotp
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 from sqlalchemy import String
 from sqlalchemy.types import TypeDecorator
 
@@ -126,7 +127,16 @@ def random_token(nbytes: int = 24) -> str:
 
 # ---------- Шифрование чувствительных полей ----------
 
-_fernet = Fernet(settings.FIELD_ENCRYPTION_KEY.encode())
+log = logging.getLogger(__name__)
+
+# Первый ключ шифрует, все — расшифровывают: так ключ можно сменить без простоя (см. app/reencrypt_fields.py)
+_fernet = MultiFernet([Fernet(k.encode()) for k in settings.field_encryption_keys])
+
+# Шифротекст Fernet всегда начинается с байта версии 0x80 — в base64 это «gAAAAA»
+FERNET_PREFIX = "gAAAAA"
+
+# Сколько значений не удалось расшифровать с момента запуска процесса (показывается в /api/health)
+decrypt_failures = 0
 
 
 class EncryptedString(TypeDecorator):
@@ -144,12 +154,29 @@ class EncryptedString(TypeDecorator):
         return _fernet.encrypt(str(value).encode()).decode()
 
     def process_result_value(self, value, dialect):
+        global decrypt_failures
         if value is None or value == "":
             return value
         try:
             return _fernet.decrypt(value.encode()).decode()
         except InvalidToken:
+            if not value.startswith(FERNET_PREFIX):
+                return value  # значение записано до включения шифрования — хранится как есть
+            # Шифротекст, который не подходит ни к одному ключу: скорее всего, сменили FIELD_ENCRYPTION_KEY,
+            # не оставив старый ключ. Значение возвращается как есть (не None!), чтобы сохранение формы
+            # не затёрло данные, которые ещё можно восстановить старым ключом.
+            decrypt_failures += 1
+            if decrypt_failures <= 5 or decrypt_failures % 1000 == 0:
+                log.error("Не удалось расшифровать поле (всего ошибок: %s). Проверьте FIELD_ENCRYPTION_KEY: "
+                          "при смене ключа старый указывается вторым через запятую", decrypt_failures)
             return value
+
+
+def reencrypt_token(value: str) -> str:
+    """Перешифровать значение текущим (первым) ключом; незашифрованное значение — зашифровать."""
+    if value.startswith(FERNET_PREFIX):
+        return _fernet.rotate(value.encode()).decode()
+    return _fernet.encrypt(value.encode()).decode()
 
 
 def normalize_phone(phone: str | None) -> str | None:

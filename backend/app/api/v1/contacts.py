@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require
@@ -10,7 +10,7 @@ from app.models import Contact, User
 from app.schemas.common import Page
 from app.schemas.crm import ContactCreate, ContactOut, ContactUpdate
 from app.services import access
-from app.services.common import apply_sort, clean_custom_fields, paginate
+from app.services.common import apply_sort, clean_custom_fields, contains, paginate
 from app.services.journal import apply_changes, audit, log_activity, log_field_changes
 
 router = APIRouter(prefix="/contacts", tags=["Клиенты: контакты"])
@@ -40,9 +40,8 @@ def list_contacts(
 ):
     stmt = access.scope_contacts(select(Contact).where(Contact.deleted_at.is_(None)), user)
     if q:
-        like = f"%{q.lower()}%"
-        conds = [func.lower(Contact.full_name).like(like), func.lower(func.coalesce(Contact.email, "")).like(like),
-                 func.lower(func.coalesce(Contact.position, "")).like(like)]
+        conds = [contains(Contact.full_name, q), contains(Contact.email, q),
+                 contains(Contact.position, q)]
         if (n := normalize_phone(q)) and len(n) >= 6:
             h = phone_hash(q)
             conds += [Contact.phone_mobile_hash == h, Contact.phone_work_hash == h]

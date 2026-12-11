@@ -13,7 +13,16 @@ from app.models import Company, Contact, Deal, User
 from app.schemas.common import Page
 from app.schemas.crm import BulkAssign, CompanyCreate, CompanyOut, CompanyUpdate
 from app.services import access
-from app.services.common import apply_sort, clean_custom_fields, ensure_inn, get_setting, paginate
+from app.services.common import (
+    apply_sort,
+    clean_custom_fields,
+    contains,
+    ensure_inn,
+    get_setting,
+    id_in_any,
+    paginate,
+    starts_with,
+)
 from app.services.journal import apply_changes, audit, log_activity, log_field_changes
 from app.services.notify import notify
 
@@ -51,16 +60,19 @@ def _dt(d: date, end: bool = False) -> datetime:
 
 def search_clause(q: str):
     q = q.strip()
-    like = f"%{q.lower()}%"
-    conds = [func.lower(Company.name).like(like), func.lower(func.coalesce(Company.full_name, "")).like(like),
-             Company.inn.like(f"{q}%")]
+    ids = [
+        select(Company.id).where(contains(Company.name, q)),
+        select(Company.id).where(contains(Company.full_name, q)),
+        select(Company.id).where(starts_with(Company.inn, q)),
+        # поиск компании по ФИО её контактов
+        select(Contact.company_id).where(contains(Contact.full_name, q)),
+    ]
     if (norm := normalize_phone(q)) and len(norm) >= 6:
-        conds.append(Company.phone_hash == phone_hash(q))
+        h = phone_hash(q)
+        ids.append(select(Company.id).where(Company.phone_hash == h))
         # поиск компании по телефону её контактов
-        conds.append(Company.id.in_(select(Contact.company_id).where(
-            or_(Contact.phone_mobile_hash == phone_hash(q), Contact.phone_work_hash == phone_hash(q)))))
-    conds.append(Company.id.in_(select(Contact.company_id).where(func.lower(Contact.full_name).like(like))))
-    return or_(*conds)
+        ids.append(select(Contact.company_id).where(or_(Contact.phone_mobile_hash == h, Contact.phone_work_hash == h)))
+    return id_in_any(Company.id, *ids)
 
 
 @router.get("", response_model=Page[CompanyOut], summary="Список компаний с фильтрами")

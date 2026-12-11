@@ -104,7 +104,7 @@ docker compose up -d --build     # миграции БД применяются 
 
 | Что | Как |
 |---|---|
-| Доступность | `GET /api/health` → `{"api":"ok","database":"ok","redis":"ok"}`, код 503 при недоступной БД. Подключите к Zabbix / Uptime Kuma / Prometheus blackbox |
+| Доступность | `GET /api/health` → `{"api":"ok","database":"ok","redis":"ok","encryption":"ok"}`, код 503 при недоступной БД. `encryption: error: N` — поля не расшифровываются (неверный `FIELD_ENCRYPTION_KEY`, см. раздел 9). Подключите к Zabbix / Uptime Kuma / Prometheus blackbox |
 | Логи | `docker compose logs -f backend worker beat`; в продуктиве — драйвер логов `json-file` с ротацией или Loki |
 | Фоновые задачи | Логи `worker`, `beat`: письма, напоминания, IMAP, отчёты |
 | Действия пользователей | «Администрирование → Журнал аудита» |
@@ -119,6 +119,10 @@ docker compose up -d --scale backend=3 --scale worker=2
 При нескольких репликах backend поставьте балансировщик (nginx upstream / облачный LB) и выставьте одинаковый
 `.env` на всех узлах. Beat запускайте **в одном экземпляре**. Для Kubernetes: Deployment для backend и worker,
 single-replica Deployment для beat, управляемый PostgreSQL и Redis, S3-хранилище.
+
+Управляемый PostgreSQL должен поддерживать расширение `pg_trgm` (индексы для поиска; есть в Yandex Managed
+PostgreSQL, Amazon RDS, Cloud SQL). Миграция подключает его сама: это «доверенное» расширение PostgreSQL 13+,
+права суперпользователя не нужны.
 
 ## 8. Интеграции
 
@@ -139,6 +143,11 @@ single-replica Deployment для beat, управляемый PostgreSQL и Redi
 - Ключи `SECRET_KEY`, `FIELD_ENCRYPTION_KEY` и `BLIND_INDEX_KEY` храните в менеджере секретов; смена `SECRET_KEY`
   разлогинит всех пользователей. Если `BLIND_INDEX_KEY` не задан, индекс телефонов построен на `SECRET_KEY` —
   перед сменой `SECRET_KEY` задайте `BLIND_INDEX_KEY` и выполните `python -m app.rehash_phones`.
+- Смена `FIELD_ENCRYPTION_KEY` без потери данных: укажите в `.env` оба ключа через запятую, новый первым
+  (`FIELD_ENCRYPTION_KEY=<новый>,<старый>`), перезапустите систему, выполните
+  `docker compose exec backend python -m app.reencrypt_fields`, затем уберите старый ключ и перезапустите ещё раз.
+  Если указать только новый ключ, старые телефоны и секреты 2FA перестанут читаться (`/api/health` покажет
+  `encryption: error`) — верните старый ключ вторым через запятую, данные не теряются.
 - Заголовки безопасности интерфейса (CSP, `X-Frame-Options`, HSTS) задаёт `frontend/security-headers.conf`.
   HSTS отправляется, когда TLS-прокси передаёт `X-Forwarded-Proto: https`.
 - Проводите пентест по OWASP Top 10 перед вводом в эксплуатацию (ТЗ п. 8.2) и после крупных изменений.
