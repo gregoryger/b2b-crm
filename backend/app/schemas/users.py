@@ -9,6 +9,8 @@ from app.schemas.common import ORM
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+    # Токен Yandex SmartCaptcha — нужен после нескольких неудачных попыток (поле captcha_required в ответе)
+    captcha_token: str | None = Field(None, max_length=4096)
 
 
 class TwoFactorIn(BaseModel):
@@ -17,12 +19,13 @@ class TwoFactorIn(BaseModel):
 
 
 class RefreshIn(BaseModel):
+    """Устаревший способ: refresh-токен в теле запроса. Интерфейс передаёт его в HttpOnly-cookie."""
     refresh_token: str
 
 
 class TokenOut(BaseModel):
+    """refresh-токен в ответе не возвращается: сервер ставит HttpOnly-cookie crm_refresh."""
     access_token: str | None = None
-    refresh_token: str | None = None
     token_type: str = "bearer"
     two_factor_required: bool = False
     two_factor_token: str | None = None
@@ -86,6 +89,11 @@ class ProfileUpdate(BaseModel):
     onboarding_done: bool | None = None
 
 
+class PasswordChanged(BaseModel):
+    detail: str
+    access_token: str
+
+
 class PasswordChange(BaseModel):
     current_password: str
     new_password: str
@@ -98,6 +106,15 @@ class TotpSetupOut(BaseModel):
 
 class TotpCodeIn(BaseModel):
     code: str
+
+
+class TotpSetupIn(BaseModel):
+    password: str
+
+
+class TotpDisableIn(BaseModel):
+    code: str
+    password: str
 
 
 class NotificationOut(ORM):

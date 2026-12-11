@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react';
 import { useParams } from 'react-router-dom';
-import axios from 'axios';
+import axios, { AxiosError } from 'axios';
 import { Alert, Box, Button, Card, Center, Container, Group, Image, Loader, Modal, Stack, Table, Text, Textarea, Title } from '@mantine/core';
-import { IconCheck, IconDownload, IconX } from '@tabler/icons-react';
+import { IconCheck, IconClock, IconDownload, IconX } from '@tabler/icons-react';
 import { date, money } from '@/lib/format';
 
 interface PublicProposal {
   number: string; title: string; status: string; currency: string; vat_rate: number; valid_until: string | null;
-  created_at: string; intro: string; terms: string; total: number; vat: number;
+  created_at: string; intro: string; terms: string; total: number; vat: number; expired: boolean;
   items: { n: number; name: string; description: string | null; quantity: number; unit: string; price: number; discount_percent: number; total: number }[];
   company: { name: string } | null;
   seller: { name: string; phone: string; email: string; website: string; has_logo: boolean; accent_color: string };
@@ -23,6 +23,7 @@ export default function PublicProposalPage() {
   const [decision, setDecision] = useState<'approved' | 'rejected' | null>(null);
   const [comment, setComment] = useState('');
   const [sending, setSending] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const load = () => axios.get(`/api/v1/public/proposals/${token}`).then((r) => setP(r.data)).catch(() => setError(true));
   useEffect(() => {
     load();
@@ -39,9 +40,14 @@ export default function PublicProposalPage() {
 
   const submit = async () => {
     setSending(true);
+    setSubmitError(null);
     try {
       await axios.post(`/api/v1/public/proposals/${token}/decision`, { decision, comment: comment || null });
       setDecision(null);
+      await load();
+    } catch (e) {
+      const detail = (e as AxiosError<{ detail?: string }>).response?.data?.detail;
+      setSubmitError(typeof detail === 'string' ? detail : 'Не удалось отправить решение. Попробуйте ещё раз');
       await load();
     } finally {
       setSending(false);
@@ -69,6 +75,11 @@ export default function PublicProposalPage() {
               <Alert color={p.status === 'approved' ? 'teal' : 'gray'} icon={p.status === 'approved' ? <IconCheck /> : <IconX />}>
                 {p.status === 'approved' ? 'Вы согласовали предложение. Менеджер свяжется с вами для оформления документов.' : 'Вы отклонили предложение.'}
                 {p.client_comment && <> Ваш комментарий: «{p.client_comment}»</>}
+              </Alert>
+            )}
+            {p.expired && (
+              <Alert color="orange" icon={<IconClock />}>
+                Срок действия предложения истёк. Свяжитесь с менеджером — он подготовит актуальное предложение.
               </Alert>
             )}
             <div>
@@ -119,7 +130,7 @@ export default function PublicProposalPage() {
               <Button variant="default" leftSection={<IconDownload size={16} />} component="a" href={`/api/v1/public/proposals/${token}/pdf`} target="_blank">
                 Скачать PDF
               </Button>
-              {!decided && (
+              {!decided && !p.expired && (
                 <Group>
                   <Button variant="default" color="red" onClick={() => setDecision('rejected')}>Отклонить</Button>
                   <Button color="teal" leftSection={<IconCheck size={16} />} onClick={() => setDecision('approved')} style={{ background: accent }}>
@@ -131,10 +142,11 @@ export default function PublicProposalPage() {
           </Stack>
         </Card>
       </Container>
-      <Modal opened={!!decision} onClose={() => setDecision(null)} title={decision === 'approved' ? 'Согласовать предложение' : 'Отклонить предложение'}>
+      <Modal opened={!!decision} onClose={() => { setDecision(null); setSubmitError(null); }} title={decision === 'approved' ? 'Согласовать предложение' : 'Отклонить предложение'}>
         <Stack>
           <Textarea label={decision === 'approved' ? 'Комментарий (необязательно)' : 'Подскажите, что не подошло? (необязательно)'}
             autosize minRows={3} value={comment} onChange={(e) => setComment(e.currentTarget.value)} />
+          {submitError && <Alert color="red">{submitError}</Alert>}
           <Group justify="flex-end">
             <Button variant="default" onClick={() => setDecision(null)}>Отмена</Button>
             <Button color={decision === 'approved' ? 'teal' : 'red'} loading={sending} onClick={submit}>Подтвердить</Button>

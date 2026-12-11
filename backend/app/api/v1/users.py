@@ -3,12 +3,14 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require
+from app.api.v1.auth import drop_all_sessions
 from app.core.permissions import PERMISSIONS, ROLE_LABELS, Role
 from app.core.security import generate_password, hash_password, validate_password_strength
 from app.db.session import get_db
 from app.models import Notification, RefreshToken, User
 from app.schemas.common import UserRef
 from app.schemas.users import NotificationOut, UserCreate, UserOut, UserUpdate
+from app.services.common import contains
 from app.services.journal import audit
 from app.services.notify import enqueue
 
@@ -36,8 +38,7 @@ def list_users(q: str | None = None, role: str | None = None, is_active: bool | 
                user: User = Depends(require("users.manage")), db: Session = Depends(get_db)):
     stmt = select(User).order_by(User.is_active.desc(), User.full_name)
     if q:
-        like = f"%{q.lower()}%"
-        stmt = stmt.where(or_(func.lower(User.full_name).like(like), func.lower(User.email).like(like)))
+        stmt = stmt.where(or_(contains(User.full_name, q), contains(User.email, q)))
     if role:
         stmt = stmt.where(User.role == role)
     if is_active is not None:
@@ -121,7 +122,7 @@ def reset_password(user_id: int, request: Request, admin: User = Depends(require
     user.must_change_password = True
     user.failed_logins = 0
     user.locked_until = None
-    db.execute(update(RefreshToken).where(RefreshToken.user_id == user.id).values(revoked=True))
+    drop_all_sessions(db, user.id)
     audit(db, admin, "password_reset", f"Сброшен пароль пользователя {user.email}", entity="user",
           entity_id=user.id, request=request)
     db.commit()

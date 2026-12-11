@@ -49,7 +49,7 @@ export default function TasksPage() {
       setScope(params.get('scope') === 'all' && can('tasks.view_all') ? 'all' : 'mine');
       setAssignee(can('tasks.view_all') ? params.get('assignee') || null : null);
     }
-  }, [params, can]);
+  }, [params, can, setTab, setTypes, setPage, setScope, setAssignee]);
 
   useEffect(() => {
     const openId = params.get('open');

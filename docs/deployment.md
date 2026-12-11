@@ -22,13 +22,18 @@ cp .env.example .env
 |---|---|
 | `SECRET_KEY` | Случайная строка 48+ символов: `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` |
 | `FIELD_ENCRYPTION_KEY` | Ключ шифрования телефонов: `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. **Храните резервную копию ключа отдельно от бэкапов БД — без него зашифрованные поля не восстановить.** |
-| `PUBLIC_BASE_URL` | Внешний адрес, например `https://crm.company.ru` (для ссылок в письмах, трекинга, КП) |
+| `BLIND_INDEX_KEY` | Ключ индекса для поиска по телефонам — случайная строка 48+ символов (как `SECRET_KEY`, но другая). Если система уже работала без него — после задания ключа выполните `docker compose exec backend python -m app.rehash_phones` |
+| `PUBLIC_BASE_URL` | Внешний адрес, например `https://crm.company.ru` (для ссылок в письмах, трекинга, КП). При `https://` cookie сессии получает флаг `Secure` |
 | `CORS_ORIGINS` | Тот же адрес |
 | `POSTGRES_PASSWORD`, `S3_SECRET_KEY` | Надёжные пароли |
 | `SMTP_*`, `MAIL_FROM` | Почтовый сервер для отправки писем |
 | `IMAP_*` | Ящик для приёма заявок (например, sales@company.ru), `IMAP_ENABLED=true` |
 | `TELEGRAM_BOT_TOKEN` | Токен бота от @BotFather |
-| `TELEPHONY_*` | Параметры АТС, `TELEPHONY_WEBHOOK_SECRET` — секрет вебхука |
+| `TELEPHONY_*` | Параметры АТС, `TELEPHONY_WEBHOOK_SECRET` — секрет вебхука (не короче 16 символов; иначе в продуктиве вебхук отключён) |
+
+При `ENV=production` система не запустится, если `SECRET_KEY`, `FIELD_ENCRYPTION_KEY` или `BLIND_INDEX_KEY`
+остались заглушками из `.env.example`, а `SECRET_KEY` короче 32 символов. О слабых `S3_SECRET_KEY` и
+`TELEPHONY_WEBHOOK_SECRET` сервер предупреждает в логе при старте.
 | `STORAGE_BACKEND`, `S3_*` | Для Yandex Object Storage: `S3_ENDPOINT_URL=https://storage.yandexcloud.net`, ключи сервисного аккаунта |
 
 Запуск:
@@ -45,7 +50,24 @@ docker compose exec backend python -m app.seed      # справочники и 
 
 ## 3. HTTPS
 
-Порт `HTTP_PORT` (по умолчанию 8080) закрывается обратным прокси с TLS 1.2+. Пример для nginx на хосте:
+**Самый простой вариант — Caddy в составе Docker Compose** (сертификат Let's Encrypt выпускается и продлевается
+автоматически). Нужны DNS-запись домена на сервер, открытые порты 80 и 443 и Docker Compose 2.24+. В `.env`:
+
+```bash
+DOMAIN=crm.company.ru
+PUBLIC_BASE_URL=https://crm.company.ru
+CORS_ORIGINS=https://crm.company.ru
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+```
+
+Порт фронтенда при этом наружу не публикуется, HTTP перенаправляется на HTTPS, HSTS включается сам.
+Настройки прокси — в `deploy/Caddyfile`.
+
+**Свой TLS-прокси на хосте.** Порт `HTTP_PORT` (по умолчанию 8080) закрывается обратным прокси с TLS 1.2+.
+Пример для nginx на хосте:
 
 ```nginx
 server {
@@ -99,11 +121,30 @@ docker compose up -d --build     # миграции БД применяются 
 
 | Что | Как |
 |---|---|
-| Доступность | `GET /api/health` → `{"api":"ok","database":"ok","redis":"ok"}`, код 503 при недоступной БД. Подключите к Zabbix / Uptime Kuma / Prometheus blackbox |
-| Логи | `docker compose logs -f backend worker beat`; в продуктиве — драйвер логов `json-file` с ротацией или Loki |
+| Доступность | `GET /api/health` → `{"api":"ok","database":"ok","redis":"ok","encryption":"ok"}`, код 503 при недоступной БД. `encryption: error: N` — поля не расшифровываются (неверный `FIELD_ENCRYPTION_KEY`, см. раздел 9). Подключите к Zabbix / Uptime Kuma / Prometheus blackbox |
+| Логи | `docker compose logs -f backend worker beat`; в продуктиве — драйвер логов `json-file` с ротацией или Loki. `LOG_FORMAT=json` — одна строка JSON на событие |
+| Поиск запроса | У каждого запроса есть `X-Request-ID` (назначает nginx). Он есть в журнале nginx (`rid=…`), в каждой строке лога backend и в ответе об ошибке 500 («Код обращения: …»). Пользователь сообщает код — `docker compose logs backend \| grep <код>`. В логах worker на его месте — идентификатор задачи Celery |
+| Метрики | Prometheus: `GET http://backend:8000/api/metrics` с заголовком `Authorization: Bearer <METRICS_TOKEN>` (без токена эндпоинт выключен; через nginx наружу не отдаётся). `crm_http_requests_total{method,route,status}` и `crm_http_request_duration_seconds` по шаблонам маршрутов, со всех процессов uvicorn |
+| Ошибки | `SENTRY_DSN` — необработанные исключения backend и worker уходят в Sentry или GlitchTip. IP, email, cookie, тела запросов и локальные переменные не передаются |
 | Фоновые задачи | Логи `worker`, `beat`: письма, напоминания, IMAP, отчёты |
 | Действия пользователей | «Администрирование → Журнал аудита» |
 | Контейнеры | Healthcheck backend встроен в образ; `restart: unless-stopped` для всех сервисов |
+
+Пример задания для Prometheus (Prometheus в той же сети Docker, токен — в файле):
+
+```yaml
+scrape_configs:
+  - job_name: crm
+    authorization:
+      credentials_file: /etc/prometheus/crm_metrics_token
+    static_configs:
+      - targets: ["backend:8000"]
+    metrics_path: /api/metrics
+```
+
+Полезные запросы: доля ошибок `sum(rate(crm_http_requests_total{status=~"5.."}[5m])) / sum(rate(crm_http_requests_total[5m]))`,
+95-й перцентиль времени ответа `histogram_quantile(0.95, sum by (le) (rate(crm_http_request_duration_seconds_bucket[5m])))`.
+При `--scale backend=N` Prometheus должен опрашивать каждую реплику (`dns_sd_configs` по имени `backend`).
 
 ## 7. Масштабирование
 
@@ -114,6 +155,10 @@ docker compose up -d --scale backend=3 --scale worker=2
 При нескольких репликах backend поставьте балансировщик (nginx upstream / облачный LB) и выставьте одинаковый
 `.env` на всех узлах. Beat запускайте **в одном экземпляре**. Для Kubernetes: Deployment для backend и worker,
 single-replica Deployment для beat, управляемый PostgreSQL и Redis, S3-хранилище.
+
+Управляемый PostgreSQL должен поддерживать расширение `pg_trgm` (индексы для поиска; есть в Yandex Managed
+PostgreSQL, Amazon RDS, Cloud SQL). Миграция подключает его сама: это «доверенное» расширение PostgreSQL 13+,
+права суперпользователя не нужны.
 
 ## 8. Интеграции
 
@@ -131,7 +176,29 @@ single-replica Deployment для beat, управляемый PostgreSQL и Redi
 - Регулярно обновляйте образы (`docker compose pull && docker compose up -d --build`).
 - Ограничьте доступ к серверу по SSH-ключам, закройте все порты, кроме 443.
 - Включите 2FA для администраторов и руководителей.
-- Ключи `SECRET_KEY` и `FIELD_ENCRYPTION_KEY` храните в менеджере секретов; смена `SECRET_KEY` разлогинит всех пользователей.
+- **Капча при входе (рекомендуется).** Без неё после 5 неверных паролей учётная запись блокируется на 15 минут —
+  и этим может воспользоваться любой, кто знает email сотрудника. С капчей учётная запись не блокируется: после
+  `CAPTCHA_AFTER_FAILURES` (по умолчанию 3) неудачных попыток вход с этим email требует пройти проверку
+  «Я не робот», без неё пароль даже не проверяется. Подключение:
+  1. В консоли Yandex Cloud создайте капчу SmartCaptcha и укажите в списке хостов домен CRM.
+  2. Задайте в `.env` ключи `SMARTCAPTCHA_SITE_KEY` (клиента) и `SMARTCAPTCHA_SERVER_KEY` (сервера), перезапустите
+     backend.
+  3. Сервер должен обращаться к `https://smartcaptcha.cloud.yandex.ru`, браузеры — к `smartcaptcha.cloud.yandex.ru`
+     и `captcha-api.yandex.ru` (разрешены в CSP, `frontend/security-headers.conf`).
+
+  Если сервис капчи недоступен, вход с капчей не пропускается: затрагивает только тех, кто уже ошибся паролем,
+  и снимается через 15 минут после последней ошибки. Неверные коды 2FA по-прежнему блокируют учётную запись —
+  их может вводить только тот, кто знает пароль.
+- Ключи `SECRET_KEY`, `FIELD_ENCRYPTION_KEY` и `BLIND_INDEX_KEY` храните в менеджере секретов; смена `SECRET_KEY`
+  разлогинит всех пользователей. Если `BLIND_INDEX_KEY` не задан, индекс телефонов построен на `SECRET_KEY` —
+  перед сменой `SECRET_KEY` задайте `BLIND_INDEX_KEY` и выполните `python -m app.rehash_phones`.
+- Смена `FIELD_ENCRYPTION_KEY` без потери данных: укажите в `.env` оба ключа через запятую, новый первым
+  (`FIELD_ENCRYPTION_KEY=<новый>,<старый>`), перезапустите систему, выполните
+  `docker compose exec backend python -m app.reencrypt_fields`, затем уберите старый ключ и перезапустите ещё раз.
+  Если указать только новый ключ, старые телефоны и секреты 2FA перестанут читаться (`/api/health` покажет
+  `encryption: error`) — верните старый ключ вторым через запятую, данные не теряются.
+- Заголовки безопасности интерфейса (CSP, `X-Frame-Options`, HSTS) задаёт `frontend/security-headers.conf`.
+  HSTS отправляется, когда TLS-прокси передаёт `X-Forwarded-Proto: https`.
 - Проводите пентест по OWASP Top 10 перед вводом в эксплуатацию (ТЗ п. 8.2) и после крупных изменений.
 
 ## 10. Нагрузочное тестирование (ТЗ п. 8.2)

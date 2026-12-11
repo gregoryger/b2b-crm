@@ -56,7 +56,9 @@ def _profile(db: Session) -> dict:
             from app.services.storage import get_storage
 
             data = get_storage().get(profile["logo_key"])
-            mime = "image/svg+xml" if profile["logo_key"].endswith(".svg") else "image/png"
+            key = profile["logo_key"]
+            mime = ("image/svg+xml" if key.endswith(".svg")
+                    else "image/jpeg" if key.endswith((".jpg", ".jpeg")) else "image/png")
             logo = f"data:{mime};base64,{base64.b64encode(data).decode()}"
         except Exception:
             logo = None

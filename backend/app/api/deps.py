@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.core.permissions import has_perm
 from app.core.ratelimit import client_ip  # noqa: F401 — единая точка определения IP клиента
-from app.core.security import decode_token
+from app.core.security import decode_token, token_matches_password
 from app.db.session import get_db
 from app.models import User
 
@@ -30,6 +30,8 @@ def get_current_user(
     user = db.get(User, int(payload["sub"]))
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Учётная запись заблокирована")
+    if not token_matches_password(payload, user.password_hash):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Сессия завершена, войдите заново")
     request.state.user_id = user.id
     return user
 

@@ -2,6 +2,10 @@ from celery import Celery
 from celery.schedules import crontab
 
 from app.core.config import settings
+from app.core.observability import setup_sentry, setup_worker_logging
+
+setup_worker_logging()
+setup_sentry("worker")
 
 celery = Celery("crm", broker=settings.REDIS_URL, backend=settings.REDIS_URL, include=["app.worker.tasks"])
 celery.conf.update(

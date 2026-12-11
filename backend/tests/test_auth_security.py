@@ -1,3 +1,5 @@
+import time
+
 import pyotp
 from sqlalchemy import text
 
@@ -37,15 +39,22 @@ def test_account_lock_after_failed_attempts(client, admin):
 
 
 def test_refresh_rotation_and_reuse_detection(client):
-    r = client.post("/api/v1/auth/login", json={"email": "nikitin@demo.ru", "password": "demo12345"},
-                    headers={"X-Real-IP": "10.3.0.1"})
-    rt = r.json()["refresh_token"]
-    r2 = client.post("/api/v1/auth/refresh", json={"refresh_token": rt})
-    assert r2.status_code == 200
-    new_rt = r2.json()["refresh_token"]
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    browser = TestClient(app)  # отдельная «вкладка браузера» со своими cookie
+    r = browser.post("/api/v1/auth/login", json={"email": "nikitin@demo.ru", "password": "demo12345"},
+                     headers={"X-Real-IP": "10.3.0.1"})
+    assert "refresh_token" not in r.json()  # refresh-токен недоступен JavaScript
+    rt = r.cookies["crm_refresh"]
+    r2 = browser.post("/api/v1/auth/refresh")
+    assert r2.status_code == 200 and r2.json()["access_token"]
+    new_rt = browser.cookies["crm_refresh"]
+    assert new_rt != rt
     # повторное использование старого токена — отказ и отзыв всех сессий
-    assert client.post("/api/v1/auth/refresh", json={"refresh_token": rt}).status_code == 401
-    assert client.post("/api/v1/auth/refresh", json={"refresh_token": new_rt}).status_code == 401
+    assert TestClient(app, cookies={"crm_refresh": rt}).post("/api/v1/auth/refresh").status_code == 401
+    assert TestClient(app, cookies={"crm_refresh": new_rt}).post("/api/v1/auth/refresh").status_code == 401
 
 
 def test_two_factor_flow(client, admin):
@@ -54,14 +63,16 @@ def test_two_factor_flow(client, admin):
     tok = client.post("/api/v1/auth/login", json={"email": "twofa@demo.ru", "password": "secret123"},
                       headers={"X-Real-IP": "10.4.0.1"}).json()["access_token"]
     h = {"Authorization": f"Bearer {tok}"}
-    secret = client.post("/api/v1/auth/me/2fa/setup", headers=h).json()["secret"]
+    secret = client.post("/api/v1/auth/me/2fa/setup", headers=h, json={"password": "secret123"}).json()["secret"]
     assert client.post("/api/v1/auth/me/2fa/enable", headers=h, json={"code": "000000"}).status_code == 400
     assert client.post("/api/v1/auth/me/2fa/enable", headers=h,
                        json={"code": pyotp.TOTP(secret).now()}).status_code == 200
     r = client.post("/api/v1/auth/login", json={"email": "twofa@demo.ru", "password": "secret123"},
                     headers={"X-Real-IP": "10.4.0.2"}).json()
     assert r["two_factor_required"] and r["access_token"] is None
-    r2 = client.post("/api/v1/auth/2fa", json={"token": r["two_factor_token"], "code": pyotp.TOTP(secret).now()},
+    # код из того же 30-секундного интервала уже использован при включении — берём следующий
+    next_code = pyotp.TOTP(secret).at(time.time() + 30)
+    r2 = client.post("/api/v1/auth/2fa", json={"token": r["two_factor_token"], "code": next_code},
                      headers={"X-Real-IP": "10.4.0.3"})
     assert r2.status_code == 200 and r2.json()["access_token"]
 

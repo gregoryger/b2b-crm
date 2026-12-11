@@ -2,22 +2,26 @@ import axios, { AxiosError, AxiosRequestConfig } from 'axios';
 import { notifications } from '@mantine/notifications';
 
 const ACCESS = 'crm.access';
-const REFRESH = 'crm.refresh';
+// Признак «пользователь входил в этом браузере»: сам refresh-токен лежит в HttpOnly-cookie и JavaScript не виден
+const SESSION = 'crm.session';
+// Старые версии интерфейса хранили refresh-токен в localStorage — однократно переносим его в cookie
+const LEGACY_REFRESH = 'crm.refresh';
 
 export const tokens = {
   get access() {
     return localStorage.getItem(ACCESS);
   },
-  get refresh() {
-    return localStorage.getItem(REFRESH);
+  get hasSession() {
+    return !!(localStorage.getItem(SESSION) || localStorage.getItem(ACCESS) || localStorage.getItem(LEGACY_REFRESH));
   },
-  set(access: string, refresh: string) {
+  setAccess(access: string) {
     localStorage.setItem(ACCESS, access);
-    localStorage.setItem(REFRESH, refresh);
+    localStorage.setItem(SESSION, '1');
   },
   clear() {
     localStorage.removeItem(ACCESS);
-    localStorage.removeItem(REFRESH);
+    localStorage.removeItem(SESSION);
+    localStorage.removeItem(LEGACY_REFRESH);
   },
 };
 
@@ -29,29 +33,50 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-let refreshing: Promise<string | null> | null = null;
-
-async function refreshAccess(): Promise<string | null> {
-  const rt = tokens.refresh;
-  if (!rt) return null;
+async function doRefresh(staleAccess: string | null): Promise<string | null> {
+  // Пока ждали блокировку, другая вкладка могла уже обновить токен — берём его, не тратя refresh-токен
+  const current = tokens.access;
+  if (current && current !== staleAccess) return current;
+  const legacy = localStorage.getItem(LEGACY_REFRESH);
   try {
-    const { data } = await axios.post('/api/v1/auth/refresh', { refresh_token: rt });
-    tokens.set(data.access_token, data.refresh_token);
+    const { data } = await axios.post('/api/v1/auth/refresh', legacy ? { refresh_token: legacy } : undefined);
+    localStorage.removeItem(LEGACY_REFRESH);
+    tokens.setAccess(data.access_token);
     return data.access_token;
-  } catch {
-    tokens.clear();
+  } catch (e) {
+    if ((e as AxiosError).response?.status === 401) tokens.clear();
     return null;
   }
 }
+
+let refreshing: Promise<string | null> | null = null;
+
+/**
+ * Обновление access-токена. Refresh-токен одноразовый (ротация), поэтому вкладки обновляют его строго
+ * по очереди (Web Locks API): иначе две вкладки предъявили бы один токен, и сервер принял бы это за кражу.
+ */
+export function refreshAccess(staleAccess: string | null = tokens.access): Promise<string | null> {
+  if (!refreshing) {
+    const run = () => doRefresh(staleAccess);
+    const locked = typeof navigator !== 'undefined' && navigator.locks
+      ? navigator.locks.request('crm-auth-refresh', run)
+      : run();
+    refreshing = locked.finally(() => (refreshing = null));
+  }
+  return refreshing;
+}
+
+const NO_RETRY = ['/auth/login', '/auth/2fa', '/auth/refresh', '/auth/logout'];
 
 api.interceptors.response.use(
   (r) => r,
   async (error: AxiosError) => {
     const original = error.config as AxiosRequestConfig & { _retry?: boolean };
-    if (error.response?.status === 401 && original && !original._retry && !original.url?.includes('/auth/')) {
+    if (error.response?.status === 401 && original && !original._retry
+        && !NO_RETRY.some((u) => original.url?.includes(u))) {
       original._retry = true;
-      refreshing = refreshing ?? refreshAccess().finally(() => (refreshing = null));
-      const newToken = await refreshing;
+      const sent = String(original.headers?.Authorization ?? '').replace(/^Bearer /, '') || null;
+      const newToken = await refreshAccess(sent);
       if (newToken) {
         original.headers = { ...(original.headers || {}), Authorization: `Bearer ${newToken}` };
         return api(original);

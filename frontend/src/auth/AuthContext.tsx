@@ -1,6 +1,6 @@
 import { createContext, ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { api, tokens } from '@/api/client';
+import { api, refreshAccess, tokens } from '@/api/client';
 import type { Me } from '@/api/types';
 
 interface LoginResult {
@@ -10,7 +10,7 @@ interface LoginResult {
 interface AuthState {
   user: Me | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<LoginResult>;
+  login: (email: string, password: string, captchaToken?: string | null) => Promise<LoginResult>;
   verify2fa: (token: string, code: string) => Promise<void>;
   logout: () => Promise<void>;
   reload: () => Promise<void>;
@@ -25,12 +25,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const qc = useQueryClient();
 
   const reload = useCallback(async () => {
-    if (!tokens.access && !tokens.refresh) {
+    if (!tokens.hasSession) {
       setUser(null);
       setLoading(false);
       return;
     }
     try {
+      // access-токена нет (например, открыта новая вкладка после выхода из соседней) — пробуем cookie сессии
+      if (!tokens.access && !(await refreshAccess(null))) throw new Error('no session');
       const { data } = await api.get<Me>('/auth/me');
       setUser(data);
     } catch {
@@ -53,10 +55,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [reload, qc]);
 
   const login = useCallback(
-    async (email: string, password: string): Promise<LoginResult> => {
-      const { data } = await api.post('/auth/login', { email, password });
+    async (email: string, password: string, captchaToken?: string | null): Promise<LoginResult> => {
+      const { data } = await api.post('/auth/login', { email, password, captcha_token: captchaToken || null });
       if (data.two_factor_required) return { twoFactorToken: data.two_factor_token };
-      tokens.set(data.access_token, data.refresh_token);
+      tokens.setAccess(data.access_token);
       await reload();
       return {};
     },
@@ -66,15 +68,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const verify2fa = useCallback(
     async (token: string, code: string) => {
       const { data } = await api.post('/auth/2fa', { token, code });
-      tokens.set(data.access_token, data.refresh_token);
+      tokens.setAccess(data.access_token);
       await reload();
     },
     [reload],
   );
 
   const logout = useCallback(async () => {
-    const rt = tokens.refresh;
-    if (rt) await api.post('/auth/logout', { refresh_token: rt }).catch(() => undefined);
+    // refresh-токен в HttpOnly-cookie: сервер отзовёт его и удалит cookie
+    await api.post('/auth/logout').catch(() => undefined);
     tokens.clear();
     setUser(null);
     qc.clear();

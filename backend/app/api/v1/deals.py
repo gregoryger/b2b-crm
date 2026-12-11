@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, defaultload, noload
 
-from app.api.deps import get_current_user, require
+from app.api.deps import require
 from app.core.permissions import has_perm
 from app.db.base import utcnow
 from app.db.session import get_db
@@ -26,7 +26,7 @@ from app.models import (
 from app.schemas.common import Page
 from app.schemas.crm import BulkAssign, DealCreate, DealDetail, DealMove, DealOut, DealUpdate
 from app.services import access
-from app.services.common import apply_sort, clean_custom_fields, get_setting, paginate
+from app.services.common import apply_sort, clean_custom_fields, contains, get_setting, id_in_any, paginate
 from app.services.journal import apply_changes, audit, log_activity, log_field_changes
 from app.services.notify import notify
 
@@ -55,9 +55,9 @@ def _filtered(
 ):
     stmt = access.scope_deals(select(Deal).where(Deal.deleted_at.is_(None)), user)
     if q:
-        like = f"%{q.lower()}%"
-        stmt = stmt.where(or_(func.lower(Deal.title).like(like),
-                              Deal.company_id.in_(select(Company.id).where(func.lower(Company.name).like(like)))))
+        stmt = stmt.where(id_in_any(
+            Deal.id, select(Deal.id).where(contains(Deal.title, q)),
+            select(Deal.id).where(Deal.company_id.in_(select(Company.id).where(contains(Company.name, q))))))
     if stage_id:
         stmt = stmt.where(Deal.stage_id.in_(stage_id))
     if status:

@@ -144,7 +144,7 @@ export default function DealsPage() {
     if (params.get('view') === 'list' || stale) setView('list');
     if (params.has('status')) { setStatuses(params.get('status') === 'open' ? ['open'] : []); setStageIds([]); setQ(''); setPage(1); }
     if (params.has('owner')) setOwner(params.get('owner') || null);
-  }, [params, stale]);
+  }, [params, stale, setView, setStatuses, setStageIds, setQ, setPage, setOwner]);
   const users = useUsers('manager,head');
   const { data: stages } = useStages();
   const common = { q: debounced || undefined, owner_id: owner ?? undefined };
