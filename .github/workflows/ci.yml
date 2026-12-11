@@ -80,7 +80,7 @@ jobs:
         run: python -m pytest -q -p no:cacheprovider
 
   frontend:
-    name: Frontend — типы и сборка
+    name: Frontend — линтер, тесты, типы, сборка
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     defaults:
@@ -96,6 +96,12 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - run: npm ci --no-audit --no-fund
+
+      - name: Линтер (ESLint)
+        run: npm run lint
+
+      - name: Тесты (Vitest)
+        run: npm test
 
       - name: Проверка типов и сборка (tsc -b && vite build)
         run: npm run build

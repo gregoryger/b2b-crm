@@ -105,12 +105,14 @@ docker compose run --rm backend sh -c "pip install --user -q pytest && python -m
 
 Линтер: `docker compose run --rm backend sh -c "pip install --user -q ruff && ruff check ."`
 
+Интерфейс: `cd frontend && npm run lint && npm test` (ESLint и тесты Vitest).
+
 ### CI
 
 На каждый pull request и push в `main` GitHub Actions (`.github/workflows/ci.yml`) запускает:
 
 - **backend** — линтер `ruff`, миграции (применение, `alembic check`, откат до нуля и повторное применение)
   и тесты API на PostgreSQL 16 и Redis 7;
-- **frontend** — проверку типов TypeScript и сборку;
+- **frontend** — ESLint, тесты Vitest, проверку типов TypeScript и сборку;
 - **docker** — `docker compose config`, сборку образов backend и frontend, импорт приложения в образе и
   `nginx -t` для конфигурации интерфейса.
