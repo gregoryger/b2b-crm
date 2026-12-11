@@ -29,6 +29,7 @@
     "@mantine/spotlight": "7.17.2",
     "@tabler/icons-react": "3.24.0",
     "@tanstack/react-query": "5.62.8",
+    "altcha": "3.8.0",
     "axios": "1.7.9",
     "dayjs": "1.11.13",
     "qrcode.react": "4.2.0",

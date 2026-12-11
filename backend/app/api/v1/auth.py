@@ -127,32 +127,36 @@ def _fail_reset(email: str) -> None:
 
 BAD_CREDENTIALS = "Неверный email или пароль"
 CAPTCHA_REQUIRED = "Подтвердите, что вы не робот"
-CAPTCHA_FAILED = "Проверка «Я не робот» не пройдена. Попробуйте ещё раз"
+CAPTCHA_FAILED = "Проверка «Я не робот» не пройдена или устарела. Попробуйте ещё раз"
 
 
-def _captcha_error(status_code: int, detail: str) -> JSONResponse:
+def _captcha_error(status_code: int, detail: str, email: str, failures: int) -> JSONResponse:
+    """Ответ с новой задачей ALTCHA: интерфейс показывает проверку и решает задачу."""
     return JSONResponse({"detail": detail, "captcha_required": True,
-                         "captcha_site_key": settings.SMARTCAPTCHA_SITE_KEY}, status_code=status_code)
+                         "captcha_challenge": captcha.new_challenge(email, failures)}, status_code=status_code)
 
 
 def _bad_credentials_with_captcha(email: str) -> JSONResponse:
-    """401 и, если попыток уже много, подсказка интерфейсу сразу показать капчу."""
-    if _fail_incr(email) >= settings.CAPTCHA_AFTER_FAILURES:
-        return _captcha_error(status.HTTP_401_UNAUTHORIZED, BAD_CREDENTIALS)
+    """401 и, если попыток уже много, сразу задача для следующей попытки."""
+    failures = _fail_incr(email)
+    if failures >= settings.CAPTCHA_AFTER_FAILURES:
+        return _captcha_error(status.HTTP_401_UNAUTHORIZED, BAD_CREDENTIALS, email, failures)
     return JSONResponse({"detail": BAD_CREDENTIALS}, status_code=status.HTTP_401_UNAUTHORIZED)
 
 
 @router.post("/login", response_model=TokenOut, summary="Вход по email и паролю",
-             responses={428: {"description": "Нужна капча: передайте captcha_token (поле captcha_required)"}})
+             responses={428: {"description": "Нужна проверка «Я не робот»: решите captcha_challenge (ALTCHA) "
+                                        "и передайте решение в captcha_token"}})
 def login(data: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     email = data.email.lower()
     use_captcha = settings.captcha_enabled
     # Капча проверяется до пароля: без неё подбирать пароль к этому email нельзя
-    if use_captcha and _fail_count(email) >= settings.CAPTCHA_AFTER_FAILURES:
+    failures = _fail_count(email) if use_captcha else 0
+    if use_captcha and failures >= settings.CAPTCHA_AFTER_FAILURES:
         if not data.captcha_token:
-            return _captcha_error(status.HTTP_428_PRECONDITION_REQUIRED, CAPTCHA_REQUIRED)
-        if not captcha.verify(data.captcha_token, client_ip(request)):
-            return _captcha_error(status.HTTP_428_PRECONDITION_REQUIRED, CAPTCHA_FAILED)
+            return _captcha_error(status.HTTP_428_PRECONDITION_REQUIRED, CAPTCHA_REQUIRED, email, failures)
+        if not captcha.verify(data.captcha_token, email):
+            return _captcha_error(status.HTTP_428_PRECONDITION_REQUIRED, CAPTCHA_FAILED, email, failures)
     user = db.scalars(select(User).where(User.email == email)).first()
     if user is None:
         burn_password_check(data.password)  # одинаковое время ответа для существующих и несуществующих адресов

@@ -135,7 +135,10 @@ def test_legacy_refresh_token_in_body_moves_to_cookie(admin):
 
 # ---------- Вход: перечисление учётных записей ----------
 
-def test_lock_response_does_not_reveal_registered_emails(client):
+def test_lock_response_does_not_reveal_registered_emails(client, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "LOGIN_CAPTCHA", False)  # режим блокировки; с проверкой — test_captcha.py
     codes = []
     for i in range(6):
         r = client.post(f"{API}/auth/login", json={"email": "nobody-here@demo.ru", "password": "bad"},
