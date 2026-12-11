@@ -4,6 +4,7 @@ from datetime import timedelta
 import jwt
 import pyotp
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse
 from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
@@ -35,10 +36,12 @@ from app.schemas.users import (
     RefreshIn,
     TokenOut,
     TotpCodeIn,
+    TotpDisableIn,
+    TotpSetupIn,
     TotpSetupOut,
     TwoFactorIn,
 )
-from app.services import telegram
+from app.services import captcha, telegram
 from app.services.journal import audit
 
 router = APIRouter(prefix="/auth", tags=["Аутентификация"])
@@ -97,42 +100,81 @@ def _is_locked(user: User) -> bool:
     return bool(user.locked_until and user.locked_until > utcnow())
 
 
-# Неизвестные email «блокируются» так же, как настоящие учётные записи: иначе по ответу 423
-# можно было бы узнать, какие адреса зарегистрированы в системе
-def _unknown_key(email: str) -> str:
+# Неудачные попытки по email (в Redis, одинаково для существующих и несуществующих адресов).
+# Без капчи: неизвестные email «блокируются» так же, как настоящие учётные записи — иначе по ответу 423
+# можно было бы узнать, какие адреса зарегистрированы. С капчей: по этому счётчику требуется капча.
+def _fail_key(email: str) -> str:
     return "authfail:" + hashlib.sha256(email.encode()).hexdigest()[:32]
 
 
-def _unknown_email_locked(email: str) -> bool:
+def _fail_count(email: str) -> int:
     from app.core.ratelimit import counter_get
 
-    return counter_get(_unknown_key(email)) >= MAX_FAILED
+    return counter_get(_fail_key(email))
 
 
-def _unknown_email_failed(email: str) -> None:
+def _fail_incr(email: str) -> int:
     from app.core.ratelimit import counter_incr
 
-    counter_incr(_unknown_key(email), LOCK_MINUTES * 60)
+    return counter_incr(_fail_key(email), LOCK_MINUTES * 60)
 
 
-@router.post("/login", response_model=TokenOut, summary="Вход по email и паролю")
+def _fail_reset(email: str) -> None:
+    from app.core.ratelimit import counter_reset
+
+    counter_reset(_fail_key(email))
+
+
+BAD_CREDENTIALS = "Неверный email или пароль"
+CAPTCHA_REQUIRED = "Подтвердите, что вы не робот"
+CAPTCHA_FAILED = "Проверка «Я не робот» не пройдена. Попробуйте ещё раз"
+
+
+def _captcha_error(status_code: int, detail: str) -> JSONResponse:
+    return JSONResponse({"detail": detail, "captcha_required": True,
+                         "captcha_site_key": settings.SMARTCAPTCHA_SITE_KEY}, status_code=status_code)
+
+
+def _bad_credentials_with_captcha(email: str) -> JSONResponse:
+    """401 и, если попыток уже много, подсказка интерфейсу сразу показать капчу."""
+    if _fail_incr(email) >= settings.CAPTCHA_AFTER_FAILURES:
+        return _captcha_error(status.HTTP_401_UNAUTHORIZED, BAD_CREDENTIALS)
+    return JSONResponse({"detail": BAD_CREDENTIALS}, status_code=status.HTTP_401_UNAUTHORIZED)
+
+
+@router.post("/login", response_model=TokenOut, summary="Вход по email и паролю",
+             responses={428: {"description": "Нужна капча: передайте captcha_token (поле captcha_required)"}})
 def login(data: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
     email = data.email.lower()
+    use_captcha = settings.captcha_enabled
+    # Капча проверяется до пароля: без неё подбирать пароль к этому email нельзя
+    if use_captcha and _fail_count(email) >= settings.CAPTCHA_AFTER_FAILURES:
+        if not data.captcha_token:
+            return _captcha_error(status.HTTP_428_PRECONDITION_REQUIRED, CAPTCHA_REQUIRED)
+        if not captcha.verify(data.captcha_token, client_ip(request)):
+            return _captcha_error(status.HTTP_428_PRECONDITION_REQUIRED, CAPTCHA_FAILED)
     user = db.scalars(select(User).where(User.email == email)).first()
     if user is None:
         burn_password_check(data.password)  # одинаковое время ответа для существующих и несуществующих адресов
-        if _unknown_email_locked(email):
+        if use_captcha:
+            return _bad_credentials_with_captcha(email)
+        if _fail_count(email) >= MAX_FAILED:
             raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
-        _unknown_email_failed(email)
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный email или пароль")
+        _fail_incr(email)
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, BAD_CREDENTIALS)
+    # Блокировка остаётся и с капчей — после неверных кодов 2FA (их может вводить только знающий пароль)
     if _is_locked(user):
         burn_password_check(data.password)
         raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
     if not verify_password(data.password, user.password_hash):
-        _register_failure(user)
         audit(db, user, "login_failed", f"Неудачная попытка входа: {data.email}", request=request)
+        if use_captcha:
+            db.commit()
+            return _bad_credentials_with_captcha(email)
+        _register_failure(user)
         db.commit()
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный email или пароль")
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, BAD_CREDENTIALS)
+    _fail_reset(email)
     if not user.is_active:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Учётная запись заблокирована администратором")
     if user.totp_enabled:
@@ -263,8 +305,22 @@ def change_password(data: PasswordChange, request: Request, response: Response,
     return PasswordChanged(detail="Пароль изменён", access_token=tokens.access_token)
 
 
-@router.post("/me/2fa/setup", response_model=TotpSetupOut, summary="Начать подключение 2FA")
-def totp_setup(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def _confirm_password(db: Session, user: User, password: str, request: Request) -> None:
+    """Повторный ввод пароля для опасных действий: украденной сессии недостаточно, чтобы изменить 2FA.
+    Неверный пароль учитывается в блокировке так же, как при входе."""
+    if _is_locked(user):
+        raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
+    if not verify_password(password, user.password_hash):
+        _register_failure(user)
+        audit(db, user, "login_failed", "Неверный пароль при изменении 2FA", request=request)
+        db.commit()
+        raise HTTPException(400, "Неверный пароль")
+
+
+@router.post("/me/2fa/setup", response_model=TotpSetupOut, summary="Начать подключение 2FA (нужен пароль)")
+def totp_setup(data: TotpSetupIn, request: Request, user: User = Depends(get_current_user),
+               db: Session = Depends(get_db)):
+    _confirm_password(db, user, data.password, request)
     if user.totp_enabled:
         # Иначе укравший токен мог бы «перенастроить» 2FA и тем самым отключить её без кода
         raise HTTPException(400, "Двухфакторная аутентификация уже включена. Чтобы перенастроить её, "
@@ -292,9 +348,10 @@ def totp_enable(data: TotpCodeIn, request: Request, user: User = Depends(get_cur
     return {"detail": "Двухфакторная аутентификация включена"}
 
 
-@router.post("/me/2fa/disable", summary="Отключить 2FA")
-def totp_disable(data: TotpCodeIn, request: Request, user: User = Depends(get_current_user),
+@router.post("/me/2fa/disable", summary="Отключить 2FA (нужны пароль и код)")
+def totp_disable(data: TotpDisableIn, request: Request, user: User = Depends(get_current_user),
                  db: Session = Depends(get_db)):
+    _confirm_password(db, user, data.password, request)
     if user.totp_enabled and totp_match_counter(user.totp_secret, data.code, user.totp_last_counter) is None:
         raise HTTPException(400, "Неверный код")
     user.totp_enabled = False

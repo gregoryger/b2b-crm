@@ -117,6 +117,16 @@ def counter_get(key: str) -> int:
         return count if expires > time.time() else 0
 
 
+def counter_reset(key: str) -> None:
+    _counters.pop(key, None)
+    try:
+        r = _redis()
+        if r is not None:
+            r.delete(key)
+    except redis.RedisError:
+        pass
+
+
 def client_ip(request: Request) -> str:
     """IP клиента: заголовок X-Real-IP выставляет nginx (клиентские значения он перезаписывает).
     Порт API наружу не публикуется, поэтому подделать заголовок в обход nginx нельзя."""

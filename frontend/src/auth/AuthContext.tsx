@@ -10,7 +10,7 @@ interface LoginResult {
 interface AuthState {
   user: Me | null;
   loading: boolean;
-  login: (email: string, password: string) => Promise<LoginResult>;
+  login: (email: string, password: string, captchaToken?: string | null) => Promise<LoginResult>;
   verify2fa: (token: string, code: string) => Promise<void>;
   logout: () => Promise<void>;
   reload: () => Promise<void>;
@@ -55,8 +55,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [reload, qc]);
 
   const login = useCallback(
-    async (email: string, password: string): Promise<LoginResult> => {
-      const { data } = await api.post('/auth/login', { email, password });
+    async (email: string, password: string, captchaToken?: string | null): Promise<LoginResult> => {
+      const { data } = await api.post('/auth/login', { email, password, captcha_token: captchaToken || null });
       if (data.two_factor_required) return { twoFactorToken: data.two_factor_token };
       tokens.setAccess(data.access_token);
       await reload();

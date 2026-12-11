@@ -1,0 +1,136 @@
+# Проверки на каждый pull request и push в main: линтер, миграции, тесты API, сборка интерфейса,
+# сборка Docker-образов и проверка конфигурации nginx.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend — линтер, миграции, тесты
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      # Тот же образ, что в docker-compose.yml (в нём есть расширение pg_trgm)
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: crm
+          POSTGRES_PASSWORD: crm
+          POSTGRES_DB: crm
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U crm"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s --health-timeout 3s --health-retries 20
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      TEST_DATABASE_URL: postgresql+psycopg://crm:crm@localhost:5432/crm_test
+      TEST_REDIS_URL: redis://localhost:6379/15
+      # Почтового сервера в CI нет: отправка писем сразу получает отказ соединения
+      SMTP_HOST: localhost
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: backend/requirements*.txt
+
+      - name: Системные библиотеки WeasyPrint (PDF)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libpango-1.0-0 libpangoft2-1.0-0 fonts-dejavu-core
+
+      - name: Зависимости
+        run: pip install -r requirements-dev.txt
+
+      - name: Линтер (ruff)
+        run: ruff check .
+
+      - name: Миграции применяются, откатываются и совпадают с моделями
+        env:
+          DATABASE_URL: postgresql+psycopg://crm:crm@localhost:5432/crm
+          REDIS_URL: redis://localhost:6379/14
+        run: |
+          alembic upgrade head
+          alembic check
+          alembic downgrade base
+          alembic upgrade head
+
+      - name: Тесты API
+        run: python -m pytest -q -p no:cacheprovider
+
+  frontend:
+    name: Frontend — линтер, тесты, типы, сборка
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: Линтер (ESLint)
+        run: npm run lint
+
+      - name: Тесты (Vitest)
+        run: npm test
+
+      - name: Проверка типов и сборка (tsc -b && vite build)
+        run: npm run build
+
+  docker:
+    name: Docker — образы и конфигурация
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: docker-compose.yml корректен
+        run: |
+          cp .env.example .env
+          docker compose config -q
+          docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+          DOMAIN=crm.example.com docker compose -f docker-compose.yml -f docker-compose.https.yml config -q
+
+      - name: Caddyfile корректен
+        run: docker run --rm -e DOMAIN=crm.example.com -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+
+      - name: Образ backend
+        run: docker build -t crm-backend ./backend
+
+      - name: Backend импортируется, WeasyPrint находит системные библиотеки
+        run: docker run --rm -e ENV=dev crm-backend python -c "import app.main, weasyprint; print('ok')"
+
+      - name: Образ frontend
+        run: docker build -t crm-frontend ./frontend
+
+      - name: Конфигурация nginx корректна
+        run: docker run --rm crm-frontend nginx -t

@@ -4,7 +4,7 @@ from sqlalchemy import Select, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.permissions import has_perm
-from app.models import Company, Contact, Deal, DealMember, Invoice, Lead, Proposal, Task, User
+from app.models import Act, Company, Contact, Deal, DealMember, Invoice, Lead, Proposal, Task, User
 
 
 def scope_companies(stmt: Select, user: User) -> Select:
@@ -55,6 +55,13 @@ def scope_invoices(stmt: Select, user: User) -> Select:
     if has_perm(user.role, "deals.view_all"):
         return stmt
     return stmt.where(Invoice.owner_id == user.id)
+
+
+def scope_acts(stmt: Select, user: User) -> Select:
+    """Акты видны по тем же правилам, что и счета, к которым они выставлены."""
+    if has_perm(user.role, "deals.view_all"):
+        return stmt
+    return stmt.where(Act.invoice_id.in_(scope_invoices(select(Invoice.id), user)))
 
 
 def _not_found(what: str):
