@@ -50,7 +50,24 @@ docker compose exec backend python -m app.seed      # справочники и 
 
 ## 3. HTTPS
 
-Порт `HTTP_PORT` (по умолчанию 8080) закрывается обратным прокси с TLS 1.2+. Пример для nginx на хосте:
+**Самый простой вариант — Caddy в составе Docker Compose** (сертификат Let's Encrypt выпускается и продлевается
+автоматически). Нужны DNS-запись домена на сервер, открытые порты 80 и 443 и Docker Compose 2.24+. В `.env`:
+
+```bash
+DOMAIN=crm.company.ru
+PUBLIC_BASE_URL=https://crm.company.ru
+CORS_ORIGINS=https://crm.company.ru
+```
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+```
+
+Порт фронтенда при этом наружу не публикуется, HTTP перенаправляется на HTTPS, HSTS включается сам.
+Настройки прокси — в `deploy/Caddyfile`.
+
+**Свой TLS-прокси на хосте.** Порт `HTTP_PORT` (по умолчанию 8080) закрывается обратным прокси с TLS 1.2+.
+Пример для nginx на хосте:
 
 ```nginx
 server {
@@ -105,10 +122,29 @@ docker compose up -d --build     # миграции БД применяются 
 | Что | Как |
 |---|---|
 | Доступность | `GET /api/health` → `{"api":"ok","database":"ok","redis":"ok","encryption":"ok"}`, код 503 при недоступной БД. `encryption: error: N` — поля не расшифровываются (неверный `FIELD_ENCRYPTION_KEY`, см. раздел 9). Подключите к Zabbix / Uptime Kuma / Prometheus blackbox |
-| Логи | `docker compose logs -f backend worker beat`; в продуктиве — драйвер логов `json-file` с ротацией или Loki |
+| Логи | `docker compose logs -f backend worker beat`; в продуктиве — драйвер логов `json-file` с ротацией или Loki. `LOG_FORMAT=json` — одна строка JSON на событие |
+| Поиск запроса | У каждого запроса есть `X-Request-ID` (назначает nginx). Он есть в журнале nginx (`rid=…`), в каждой строке лога backend и в ответе об ошибке 500 («Код обращения: …»). Пользователь сообщает код — `docker compose logs backend \| grep <код>`. В логах worker на его месте — идентификатор задачи Celery |
+| Метрики | Prometheus: `GET http://backend:8000/api/metrics` с заголовком `Authorization: Bearer <METRICS_TOKEN>` (без токена эндпоинт выключен; через nginx наружу не отдаётся). `crm_http_requests_total{method,route,status}` и `crm_http_request_duration_seconds` по шаблонам маршрутов, со всех процессов uvicorn |
+| Ошибки | `SENTRY_DSN` — необработанные исключения backend и worker уходят в Sentry или GlitchTip. IP, email, cookie, тела запросов и локальные переменные не передаются |
 | Фоновые задачи | Логи `worker`, `beat`: письма, напоминания, IMAP, отчёты |
 | Действия пользователей | «Администрирование → Журнал аудита» |
 | Контейнеры | Healthcheck backend встроен в образ; `restart: unless-stopped` для всех сервисов |
+
+Пример задания для Prometheus (Prometheus в той же сети Docker, токен — в файле):
+
+```yaml
+scrape_configs:
+  - job_name: crm
+    authorization:
+      credentials_file: /etc/prometheus/crm_metrics_token
+    static_configs:
+      - targets: ["backend:8000"]
+    metrics_path: /api/metrics
+```
+
+Полезные запросы: доля ошибок `sum(rate(crm_http_requests_total{status=~"5.."}[5m])) / sum(rate(crm_http_requests_total[5m]))`,
+95-й перцентиль времени ответа `histogram_quantile(0.95, sum by (le) (rate(crm_http_request_duration_seconds_bucket[5m])))`.
+При `--scale backend=N` Prometheus должен опрашивать каждую реплику (`dns_sd_configs` по имени `backend`).
 
 ## 7. Масштабирование
 

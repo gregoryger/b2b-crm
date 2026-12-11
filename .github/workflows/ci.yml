@@ -118,6 +118,10 @@ jobs:
           cp .env.example .env
           docker compose config -q
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
+          DOMAIN=crm.example.com docker compose -f docker-compose.yml -f docker-compose.https.yml config -q
+
+      - name: Caddyfile корректен
+        run: docker run --rm -e DOMAIN=crm.example.com -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2.11-alpine caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
       - name: Образ backend
         run: docker build -t crm-backend ./backend

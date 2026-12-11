@@ -1,0 +1,31 @@
+# HTTPS с автоматическим сертификатом Let's Encrypt (Caddy) поверх основного docker-compose.yml.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+#
+# В .env задайте DOMAIN=crm.company.ru, PUBLIC_BASE_URL=https://crm.company.ru и добавьте
+# https://crm.company.ru в CORS_ORIGINS. Нужен Docker Compose 2.24+ (для `!reset`).
+services:
+  # Фронтенд больше не публикуется наружу: весь трафик идёт через Caddy
+  frontend:
+    ports: !reset []
+
+  caddy:
+    image: caddy:2.11-alpine
+    environment:
+      DOMAIN: ${DOMAIN:?Укажите DOMAIN в .env, например DOMAIN=crm.company.ru}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      # Сертификаты и ключ аккаунта ACME: без тома они перевыпускались бы при каждом пересоздании контейнера
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -55,6 +55,15 @@ class Settings(BaseSettings):
     # Число процессов uvicorn (используется и в Dockerfile); нужно для запасного лимита без Redis
     WEB_WORKERS: int = 1
 
+    # Наблюдаемость (см. app/core/observability.py и docs/deployment.md, «Мониторинг»)
+    LOG_FORMAT: str = "text"  # text | json
+    LOG_LEVEL: str = "INFO"
+    # Токен для GET /api/metrics (Prometheus). Пусто — эндпоинт отключён
+    METRICS_TOKEN: str = ""
+    # Отправка ошибок в Sentry (или совместимый GlitchTip). Пусто — выключено
+    SENTRY_DSN: str = ""
+    SENTRY_TRACES_SAMPLE_RATE: float = 0.0
+
     # Список через запятую: http://a.ru,http://b.ru
     CORS_ORIGINS: Annotated[list[str], NoDecode] = ["http://localhost:5173", "http://localhost:8080"]
     # Внешний адрес системы: используется в письмах, трекинг-пикселе, публичных ссылках
