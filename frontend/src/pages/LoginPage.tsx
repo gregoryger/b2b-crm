@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import type { AxiosError } from 'axios';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import {
   Alert,
@@ -21,6 +22,7 @@ import { useForm } from '@mantine/form';
 import { IconAlertCircle, IconChartFunnel, IconLock, IconShieldCheck, IconUsers } from '@tabler/icons-react';
 import { useAuth } from '@/auth/AuthContext';
 import { errorMessage } from '@/api/client';
+import SmartCaptcha from '@/components/SmartCaptcha';
 
 const DEMO = [
   { email: 'head@demo.ru', label: 'Руководитель' },
@@ -37,6 +39,10 @@ export default function LoginPage() {
   const [loading, setLoading] = useState(false);
   const [twoFaToken, setTwoFaToken] = useState<string | null>(null);
   const [code, setCode] = useState('');
+  // Капча появляется после нескольких неудачных попыток (сервер присылает captcha_required и ключ сайта)
+  const [captchaKey, setCaptchaKey] = useState<string | null>(null);
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const [captchaRound, setCaptchaRound] = useState(0);
   const form = useForm({
     initialValues: { email: '', password: '' },
     validate: {
@@ -52,11 +58,18 @@ export default function LoginPage() {
     setError(null);
     setLoading(true);
     try {
-      const res = await login(values.email.trim().toLowerCase(), values.password);
+      const res = await login(values.email.trim().toLowerCase(), values.password, captchaToken);
       if (res.twoFactorToken) setTwoFaToken(res.twoFactorToken);
       else navigate(from, { replace: true });
     } catch (e) {
       setError(errorMessage(e));
+      const data = (e as AxiosError<{ captcha_required?: boolean; captcha_site_key?: string }>).response?.data;
+      if (data?.captcha_required && data.captcha_site_key) setCaptchaKey(data.captcha_site_key);
+      // Токен капчи одноразовый: после любой неудачной попытки виджет показывается заново
+      if (captchaToken || data?.captcha_required) {
+        setCaptchaToken(null);
+        setCaptchaRound((n) => n + 1);
+      }
     } finally {
       setLoading(false);
     }
@@ -130,7 +143,8 @@ export default function LoginPage() {
                 <TextInput label="Email" placeholder="name@company.ru" autoComplete="username" autoFocus
                   {...form.getInputProps('email')} />
                 <PasswordInput label="Пароль" autoComplete="current-password" {...form.getInputProps('password')} />
-                <Button type="submit" loading={loading} fullWidth size="md">
+                {captchaKey && <SmartCaptcha key={captchaRound} siteKey={captchaKey} onToken={setCaptchaToken} />}
+                <Button type="submit" loading={loading} disabled={!!captchaKey && !captchaToken} fullWidth size="md">
                   Войти
                 </Button>
                 <Box mt="xs">

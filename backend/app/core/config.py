@@ -54,6 +54,13 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
     # Число процессов uvicorn (используется и в Dockerfile); нужно для запасного лимита без Redis
     WEB_WORKERS: int = 1
+    # Капча Yandex SmartCaptcha при входе: ключи клиента и сервера задаются вместе (консоль Yandex Cloud).
+    # Заданы — после CAPTCHA_AFTER_FAILURES неудачных попыток вход с этим email требует капчу, а учётная
+    # запись не блокируется: иначе любой, кто знает email сотрудника, мог бы закрыть ему вход.
+    # Не заданы — после 5 неудачных попыток учётная запись блокируется на 15 минут.
+    SMARTCAPTCHA_SITE_KEY: str = ""
+    SMARTCAPTCHA_SERVER_KEY: str = ""
+    CAPTCHA_AFTER_FAILURES: int = 3
 
     # Наблюдаемость (см. app/core/observability.py и docs/deployment.md, «Мониторинг»)
     LOG_FORMAT: str = "text"  # text | json
@@ -121,6 +128,8 @@ class Settings(BaseSettings):
             errors.append(f"BLIND_INDEX_KEY (случайная строка не короче {MIN_SECRET_LENGTH} символов)")
         if self.TELEPHONY_PROVIDER != "mock" and is_weak_secret(self.TELEPHONY_WEBHOOK_SECRET):
             errors.append("TELEPHONY_WEBHOOK_SECRET (не короче 16 символов)")
+        if bool(self.SMARTCAPTCHA_SITE_KEY) != bool(self.SMARTCAPTCHA_SERVER_KEY):
+            errors.append("SMARTCAPTCHA_SITE_KEY и SMARTCAPTCHA_SERVER_KEY (задаются вместе)")
         if errors:
             raise ValueError("В продуктиве задайте собственные значения в .env: " + "; ".join(errors))
         return self
@@ -139,6 +148,10 @@ class Settings(BaseSettings):
         if self.REFRESH_COOKIE_SECURE is not None:
             return self.REFRESH_COOKIE_SECURE
         return self.PUBLIC_BASE_URL.lower().startswith("https://")
+
+    @property
+    def captcha_enabled(self) -> bool:
+        return bool(self.SMARTCAPTCHA_SITE_KEY and self.SMARTCAPTCHA_SERVER_KEY)
 
     @property
     def telephony_webhook_enabled(self) -> bool:

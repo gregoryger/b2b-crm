@@ -9,6 +9,8 @@ from app.schemas.common import ORM
 class LoginIn(BaseModel):
     email: EmailStr
     password: str
+    # Токен Yandex SmartCaptcha — нужен после нескольких неудачных попыток (поле captcha_required в ответе)
+    captcha_token: str | None = Field(None, max_length=4096)
 
 
 class TwoFactorIn(BaseModel):
