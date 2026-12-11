@@ -54,12 +54,12 @@ class Settings(BaseSettings):
     LOGIN_RATE_LIMIT_PER_MINUTE: int = 10
     # Число процессов uvicorn (используется и в Dockerfile); нужно для запасного лимита без Redis
     WEB_WORKERS: int = 1
-    # Капча Yandex SmartCaptcha при входе: ключи клиента и сервера задаются вместе (консоль Yandex Cloud).
-    # Заданы — после CAPTCHA_AFTER_FAILURES неудачных попыток вход с этим email требует капчу, а учётная
+    # Проверка «Я не робот» при входе (ALTCHA: задача решается в браузере, внешних сервисов нет).
+    # True — после CAPTCHA_AFTER_FAILURES неудачных попыток вход с этим email требует проверку, а учётная
     # запись не блокируется: иначе любой, кто знает email сотрудника, мог бы закрыть ему вход.
-    # Не заданы — после 5 неудачных попыток учётная запись блокируется на 15 минут.
-    SMARTCAPTCHA_SITE_KEY: str = ""
-    SMARTCAPTCHA_SERVER_KEY: str = ""
+    # False — после 5 неудачных попыток учётная запись блокируется на 15 минут.
+    # Проверке нужен HTTPS (Web Crypto API браузера); по обычному HTTP она работает только на localhost.
+    LOGIN_CAPTCHA: bool = True
     CAPTCHA_AFTER_FAILURES: int = 3
 
     # Наблюдаемость (см. app/core/observability.py и docs/deployment.md, «Мониторинг»)
@@ -128,8 +128,6 @@ class Settings(BaseSettings):
             errors.append(f"BLIND_INDEX_KEY (случайная строка не короче {MIN_SECRET_LENGTH} символов)")
         if self.TELEPHONY_PROVIDER != "mock" and is_weak_secret(self.TELEPHONY_WEBHOOK_SECRET):
             errors.append("TELEPHONY_WEBHOOK_SECRET (не короче 16 символов)")
-        if bool(self.SMARTCAPTCHA_SITE_KEY) != bool(self.SMARTCAPTCHA_SERVER_KEY):
-            errors.append("SMARTCAPTCHA_SITE_KEY и SMARTCAPTCHA_SERVER_KEY (задаются вместе)")
         if errors:
             raise ValueError("В продуктиве задайте собственные значения в .env: " + "; ".join(errors))
         return self
@@ -151,7 +149,7 @@ class Settings(BaseSettings):
 
     @property
     def captcha_enabled(self) -> bool:
-        return bool(self.SMARTCAPTCHA_SITE_KEY and self.SMARTCAPTCHA_SERVER_KEY)
+        return self.LOGIN_CAPTCHA
 
     @property
     def telephony_webhook_enabled(self) -> bool:
@@ -165,6 +163,9 @@ class Settings(BaseSettings):
             log.warning("TELEPHONY_WEBHOOK_SECRET не задан или слабый — вебхук телефонии отключён")
         if self.STORAGE_BACKEND == "s3" and is_weak_secret(self.S3_SECRET_KEY, 12):
             log.warning("S3_SECRET_KEY слабый или оставлен по умолчанию — смените пароль хранилища файлов")
+        if self.LOGIN_CAPTCHA and not self.PUBLIC_BASE_URL.lower().startswith("https://"):
+            log.warning("PUBLIC_BASE_URL не https: проверка «Я не робот» при входе работает только по HTTPS. "
+                        "Включите HTTPS (docs/deployment.md, раздел 3) или задайте LOGIN_CAPTCHA=false")
         if not self.BLIND_INDEX_KEY:
             log.warning("BLIND_INDEX_KEY не задан: индекс телефонов строится на SECRET_KEY. "
                         "Задайте отдельный ключ и выполните python -m app.rehash_phones")

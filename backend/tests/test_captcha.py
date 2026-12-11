@@ -1,27 +1,24 @@
-"""Капча при входе: вместо блокировки учётной записи после неудачных попыток требуется Yandex SmartCaptcha."""
-import httpx
+"""Проверка «Я не робот» (ALTCHA) при входе: вместо блокировки учётной записи после неудачных попыток."""
+import altcha
 import pytest
 
 from app.core.config import settings
 from app.services import captcha
 from tests.test_auth_hardening import API, PASSWORD, _browser, _create_user, _login
 
-GOOD_TOKEN = "good-captcha-token"
+
+@pytest.fixture(autouse=True)
+def easy_challenges(monkeypatch):
+    """Настоящие задачи ALTCHA, но лёгкие, чтобы тесты шли быстро."""
+    monkeypatch.setattr(captcha, "BASE_COUNTER", 3)
+    monkeypatch.setattr(captcha, "COST", 10)
 
 
-@pytest.fixture
-def captcha_on(monkeypatch):
-    monkeypatch.setattr(settings, "SMARTCAPTCHA_SITE_KEY", "site-key-123")
-    monkeypatch.setattr(settings, "SMARTCAPTCHA_SERVER_KEY", "server-key-456")
-    monkeypatch.setattr(settings, "CAPTCHA_AFTER_FAILURES", 3)
-    checked = []
-
-    def fake_verify(token, ip):
-        checked.append((token, ip))
-        return token == GOOD_TOKEN
-
-    monkeypatch.setattr(captcha, "verify", fake_verify)
-    return checked
+def _solve(challenge: dict) -> str:
+    ch = altcha.Challenge.from_dict(challenge)
+    solution = altcha.solve_challenge(ch, timeout=10)
+    assert solution is not None
+    return altcha.Payload(ch, solution).to_base64()
 
 
 def _login_captcha(b, email, ip, password=PASSWORD, token=None):
@@ -29,7 +26,7 @@ def _login_captcha(b, email, ip, password=PASSWORD, token=None):
                   headers={"X-Real-IP": ip})
 
 
-def test_failures_require_captcha_instead_of_lock(admin, captcha_on):
+def test_failures_require_captcha_instead_of_lock(admin):
     email = "captcha-user@demo.ru"
     _create_user(admin, email)
     b = _browser()
@@ -37,36 +34,79 @@ def test_failures_require_captcha_instead_of_lock(admin, captcha_on):
     r2 = _login(b, email, "10.40.0.2", "wrong-2")
     assert r1.status_code == r2.status_code == 401 and "captcha_required" not in r2.json()
     r3 = _login(b, email, "10.40.0.3", "wrong-3")
-    assert r3.status_code == 401
-    assert r3.json()["captcha_required"] is True and r3.json()["captcha_site_key"] == "site-key-123"
+    assert r3.status_code == 401 and r3.json()["captcha_required"] is True
+    challenge = r3.json()["captcha_challenge"]
+    assert challenge["parameters"]["algorithm"] == "PBKDF2/SHA-256" and challenge["signature"]
 
-    # Дальше — даже верный пароль не проверяется без капчи
+    # Без решения даже верный пароль не проверяется
     r = _login(b, email, "10.40.0.4")
     assert r.status_code == 428 and r.json()["captcha_required"] is True
-    r = _login_captcha(b, email, "10.40.0.5", token="forged")
-    assert r.status_code == 428
-    # Много неудачных попыток с капчей не блокируют учётную запись
-    for i in range(6):
-        r = _login_captcha(b, email, f"10.40.1.{i}", password="wrong", token=GOOD_TOKEN)
-        assert r.status_code == 401 and r.json()["captcha_required"] is True
-    r = _login_captcha(b, email, "10.40.0.6", token=GOOD_TOKEN)
-    assert r.status_code == 200, r.text
-    assert ("good-captcha-token", "10.40.0.6") in captcha_on
+    assert _login_captcha(b, email, "10.40.0.5", token="not-a-payload").status_code == 428
 
-    # Успешный вход сбрасывает счётчик: следующий вход снова без капчи
+    # Много неудачных попыток с решённой задачей не блокируют учётную запись
+    for i in range(6):
+        r = _login_captcha(b, email, f"10.40.1.{i}", password="wrong", token=_solve(challenge))
+        assert r.status_code == 401 and r.json()["captcha_required"] is True
+        challenge = r.json()["captcha_challenge"]
+    r = _login_captcha(b, email, "10.40.0.6", token=_solve(challenge))
+    assert r.status_code == 200, r.text
+
+    # Успешный вход сбрасывает счётчик: следующий вход снова без проверки
     assert _login(b, email, "10.40.0.7").status_code == 200
 
 
-def test_unknown_email_behaves_like_existing(captcha_on):
+def test_solution_is_single_use_and_bound_to_email(admin):
+    email = "captcha-replay@demo.ru"
+    _create_user(admin, email)
+    b = _browser()
+    for i in range(3):
+        r = _login(b, email, f"10.44.0.{i}", "wrong")
+    payload = _solve(r.json()["captcha_challenge"])
+    assert _login_captcha(b, email, "10.44.1.1", password="wrong", token=payload).status_code == 401
+    # Повтор того же решения
+    assert _login_captcha(b, email, "10.44.1.2", token=payload).status_code == 428
+
+    # Решение задачи, выданной для другого адреса, не подходит
+    other = [_login(b, "captcha-other@demo.ru", f"10.44.2.{i}", "x") for i in range(3)][-1]
+    foreign = _solve(other.json()["captcha_challenge"])
+    assert _login_captcha(b, email, "10.44.1.3", token=foreign).status_code == 428
+
+
+def test_tampered_or_expired_challenge_rejected(monkeypatch):
+    import base64
+    import json
+
+    email = "tamper@demo.ru"
+    ch = captcha.new_challenge(email, 3)
+    ch["parameters"]["keyPrefix"] = "00"  # облегчить задачу, не зная секрета, нельзя
+    ch["parameters"].pop("keySignature")
+    assert captcha.verify(_solve(ch), email) is False
+
+    payload = json.loads(base64.b64decode(_solve(captcha.new_challenge(email, 3))))
+    payload["challenge"]["parameters"]["expiresAt"] += 3600  # продлить срок тоже нельзя
+    assert captcha.verify(base64.b64encode(json.dumps(payload).encode()).decode(), email) is False
+
+    monkeypatch.setattr(captcha, "TTL_SECONDS", -1)
+    assert captcha.verify(_solve(captcha.new_challenge(email, 3)), email) is False
+
+
+def test_difficulty_grows_with_failures():
+    def counter(failures):
+        ch = altcha.Challenge.from_dict(captcha.new_challenge("grow@demo.ru", failures))
+        return altcha.solve_challenge(ch, timeout=10).counter
+
+    assert counter(3) < 6
+    assert 3 * 16 <= counter(20) < 3 * 32  # рост ограничен MAX_LEVEL
+
+
+def test_unknown_email_behaves_like_existing():
     b = _browser()
     codes = [_login(b, "nobody-captcha@demo.ru", f"10.41.0.{i}", "x").status_code for i in range(4)]
     assert codes == [401, 401, 401, 428]  # не 423 и не «пользователь не найден»
-    r = _login_captcha(b, "nobody-captcha@demo.ru", "10.41.1.1", password="x", token=GOOD_TOKEN)
-    assert r.status_code == 401 and r.json()["captcha_required"] is True
 
 
-def test_without_captcha_lock_still_works(admin):
-    assert not settings.captcha_enabled
+def test_without_captcha_lock_still_works(admin, monkeypatch):
+    monkeypatch.setattr(settings, "LOGIN_CAPTCHA", False)
     email = "nocaptcha-lock@demo.ru"
     _create_user(admin, email)
     b = _browser()
@@ -74,7 +114,7 @@ def test_without_captcha_lock_still_works(admin):
     assert codes == [401] * 5 + [423]
 
 
-def test_2fa_lock_still_applies_with_captcha(admin, captcha_on):
+def test_2fa_lock_still_applies_with_captcha(admin):
     from tests.test_auth_hardening import _enable_2fa
 
     email = "captcha-2fa@demo.ru"
@@ -88,55 +128,8 @@ def test_2fa_lock_still_applies_with_captcha(admin, captcha_on):
     assert _login(b, email, "10.43.0.3").status_code == 423
 
 
-class _Resp:
-    def __init__(self, status_code, data):
-        self.status_code, self._data = status_code, data
-
-    def json(self):
-        if isinstance(self._data, Exception):
-            raise self._data
-        return self._data
-
-
-@pytest.mark.parametrize("result,ok", [
-    (_Resp(200, {"status": "ok", "message": "", "host": "crm.example.ru"}), True),
-    (_Resp(200, {"status": "failed", "message": ""}), False),
-    (_Resp(200, {"status": "failed", "message": "Invalid or expired Token."}), False),
-    (_Resp(500, {}), False),
-    (_Resp(200, ValueError("not json")), False),
-    (httpx.ConnectTimeout("timeout"), False),
-])
-def test_verify_handles_service_responses(monkeypatch, result, ok):
-    monkeypatch.setattr(settings, "SMARTCAPTCHA_SITE_KEY", "site-key-123")
-    monkeypatch.setattr(settings, "SMARTCAPTCHA_SERVER_KEY", "server-key-456")
-    sent = {}
-
-    def fake_post(url, data, timeout):
-        sent.update(url=url, data=data)
-        if isinstance(result, Exception):
-            raise result
-        return result
-
-    monkeypatch.setattr(captcha.httpx, "post", fake_post)
-    assert captcha.verify("tok", "1.2.3.4") is ok
-    assert sent["url"] == "https://smartcaptcha.cloud.yandex.ru/validate"
-    assert sent["data"] == {"secret": "server-key-456", "token": "tok", "ip": "1.2.3.4"}
-
-
-def test_verify_without_token_or_keys(monkeypatch):
-    monkeypatch.setattr(captcha.httpx, "post", lambda *a, **k: pytest.fail("сервис не должен вызываться"))
-    assert captcha.verify("tok", "1.2.3.4") is False  # ключи не заданы
-    monkeypatch.setattr(settings, "SMARTCAPTCHA_SITE_KEY", "a")
-    monkeypatch.setattr(settings, "SMARTCAPTCHA_SERVER_KEY", "b")
-    assert captcha.verify("", "1.2.3.4") is False
-
-
-def test_production_requires_both_captcha_keys():
-    from cryptography.fernet import Fernet
-
-    from app.core.config import Settings
-
-    good = {"ENV": "production", "SECRET_KEY": "x" * 48, "FIELD_ENCRYPTION_KEY": Fernet.generate_key().decode()}
-    assert Settings(_env_file=None, **good, SMARTCAPTCHA_SITE_KEY="a", SMARTCAPTCHA_SERVER_KEY="b").captcha_enabled
-    with pytest.raises(ValueError):
-        Settings(_env_file=None, **good, SMARTCAPTCHA_SITE_KEY="a")
+# "eyJjaGFsbGVuZ2UiOm51bGwsInNvbHV0aW9uIjpudWxsLCJ0ZXN0Ijp0cnVlfQ==" — «тестовый» ответ виджета (test: true)
+@pytest.mark.parametrize("payload", [None, "", "x" * 9000, "bm90IGpzb24=", "e30=",
+                                     "eyJjaGFsbGVuZ2UiOm51bGwsInNvbHV0aW9uIjpudWxsLCJ0ZXN0Ijp0cnVlfQ=="])
+def test_verify_rejects_garbage(payload):
+    assert captcha.verify(payload, "a@b.c") is False

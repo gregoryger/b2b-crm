@@ -26,7 +26,10 @@ def test_unauthorized(client):
     assert client.get("/api/v1/companies", headers={"Authorization": "Bearer bad"}).status_code == 401
 
 
-def test_account_lock_after_failed_attempts(client, admin):
+def test_account_lock_after_failed_attempts(client, admin, monkeypatch):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "LOGIN_CAPTCHA", False)  # режим блокировки; с проверкой — test_captcha.py
     r = admin.post("/users", json={"email": "lock@demo.ru", "full_name": "Блокировка Тест", "role": "manager",
                                    "password": "secret123"})
     assert r.status_code == 201, r.text
