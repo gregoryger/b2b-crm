@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.security import EncryptedString
@@ -25,6 +25,8 @@ class User(TimestampMixin, Base):
 
     totp_secret: Mapped[str | None] = mapped_column(EncryptedString())
     totp_enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Номер последнего принятого 30-секундного интервала TOTP — защита от повторного использования кода
+    totp_last_counter: Mapped[int | None] = mapped_column(BigInteger)
 
     sip_extension: Mapped[str | None] = mapped_column(String(32), index=True)
     telegram_chat_id: Mapped[str | None] = mapped_column(String(64))

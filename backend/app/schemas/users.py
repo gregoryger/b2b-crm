@@ -17,12 +17,13 @@ class TwoFactorIn(BaseModel):
 
 
 class RefreshIn(BaseModel):
+    """Устаревший способ: refresh-токен в теле запроса. Интерфейс передаёт его в HttpOnly-cookie."""
     refresh_token: str
 
 
 class TokenOut(BaseModel):
+    """refresh-токен в ответе не возвращается: сервер ставит HttpOnly-cookie crm_refresh."""
     access_token: str | None = None
-    refresh_token: str | None = None
     token_type: str = "bearer"
     two_factor_required: bool = False
     two_factor_token: str | None = None
@@ -84,6 +85,11 @@ class ProfileUpdate(BaseModel):
     notify_email: bool | None = None
     notify_telegram: bool | None = None
     onboarding_done: bool | None = None
+
+
+class PasswordChanged(BaseModel):
+    detail: str
+    access_token: str
 
 
 class PasswordChange(BaseModel):

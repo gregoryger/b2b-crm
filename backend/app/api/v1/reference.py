@@ -331,16 +331,48 @@ def put_setting(key: str, value: dict, request: Request, user: User = Depends(re
     return merged
 
 
+LOGO_MAX_BYTES = 2 * 1024 * 1024
+LOGO_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".svg": "image/svg+xml"}
+# Логотип открывается и напрямую по ссылке: даже если в SVG окажется скрипт, браузер его не выполнит
+LOGO_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox"
+# Скрипты, обработчики событий, встроенный HTML, DTD/сущности (XXE) и внешние ресурсы
+# (WeasyPrint загрузил бы их при генерации PDF — запросы с сервера во внутреннюю сеть)
+_SVG_FORBIDDEN = re.compile(
+    r"<\s*(script|foreignobject|iframe|embed|object)\b|<!(doctype|entity)|\bon[a-z]+\s*=|javascript:"
+    r"|(?:xlink:)?href\s*=\s*[\"'](?!#|data:image/)|url\(\s*[\"']?(?!#|data:image/)",
+    re.IGNORECASE,
+)
+
+
+def _detect_logo(data: bytes) -> str | None:
+    """Расширение по содержимому файла (имя и Content-Type задаёт клиент — им не доверяем)."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return None
+    head = re.sub(r"^\s*(<\?xml[^>]*\?>\s*)?(<!--.*?-->\s*)*", "", text[:4096], flags=re.DOTALL)
+    if head[:4].lower() == "<svg":
+        if _SVG_FORBIDDEN.search(text):
+            raise HTTPException(422, "SVG содержит скрипты, DOCTYPE или внешние ссылки — сохраните логотип как PNG или упрощённый SVG")
+        return ".svg"
+    return None
+
+
 @router.post("/settings/logo")
 def upload_logo(file: UploadFile = File(...), user: User = Depends(require("settings.manage")),
                 db: Session = Depends(get_db)):
-    if file.content_type not in ("image/png", "image/jpeg", "image/svg+xml"):
-        raise HTTPException(422, "Логотип должен быть в формате PNG, JPG или SVG")
-    data = file.file.read(2 * 1024 * 1024 + 1)
-    if len(data) > 2 * 1024 * 1024:
+    data = file.file.read(LOGO_MAX_BYTES + 1)
+    if len(data) > LOGO_MAX_BYTES:
         raise HTTPException(413, "Размер логотипа не должен превышать 2 МБ")
-    key = make_key("branding", file.filename or "logo.png")
-    get_storage().put(key, data, file.content_type)
+    ext = _detect_logo(data)
+    if ext is None:
+        raise HTTPException(422, "Логотип должен быть в формате PNG, JPG или SVG")
+    key = make_key("branding", f"logo{ext}")
+    get_storage().put(key, data, LOGO_MIME[ext])
     profile = get_setting(db, "company_profile")
     profile["logo_key"] = key
     set_setting(db, "company_profile", profile)
@@ -354,7 +386,8 @@ def get_logo(db: Session = Depends(get_db)):
     if not key:
         raise HTTPException(404, "Логотип не загружен")
     mime = "image/svg+xml" if key.endswith(".svg") else ("image/jpeg" if key.endswith((".jpg", ".jpeg")) else "image/png")
-    return Response(get_storage().get(key), media_type=mime, headers={"Cache-Control": "max-age=300"})
+    return Response(get_storage().get(key), media_type=mime,
+                    headers={"Cache-Control": "max-age=300", "Content-Security-Policy": LOGO_CSP})
 
 
 # ---------- API-ключи для сайта и внешних систем ----------

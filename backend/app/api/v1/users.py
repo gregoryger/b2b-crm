@@ -3,6 +3,7 @@ from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require
+from app.api.v1.auth import drop_all_sessions
 from app.core.permissions import PERMISSIONS, ROLE_LABELS, Role
 from app.core.security import generate_password, hash_password, validate_password_strength
 from app.db.session import get_db
@@ -121,7 +122,7 @@ def reset_password(user_id: int, request: Request, admin: User = Depends(require
     user.must_change_password = True
     user.failed_logins = 0
     user.locked_until = None
-    db.execute(update(RefreshToken).where(RefreshToken.user_id == user.id).values(revoked=True))
+    drop_all_sessions(db, user.id)
     audit(db, admin, "password_reset", f"Сброшен пароль пользователя {user.email}", entity="user",
           entity_id=user.id, request=request)
     db.commit()

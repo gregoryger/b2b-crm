@@ -210,7 +210,9 @@ def _find_by_phone(db: Session, phone: str) -> tuple[Contact | None, Company | N
 
 @router.post("/integrations/telephony/events", summary="Вебхук АТС: входящие/исходящие звонки, запись разговора")
 def telephony_event(event: TelephonyEvent, x_webhook_secret: str = Header(default=""), db: Session = Depends(get_db)):
-    if not hmac.compare_digest(x_webhook_secret, settings.TELEPHONY_WEBHOOK_SECRET):
+    if not settings.telephony_webhook_enabled:
+        raise HTTPException(503, "Вебхук телефонии отключён: задайте TELEPHONY_WEBHOOK_SECRET")
+    if not hmac.compare_digest(x_webhook_secret.encode(), settings.TELEPHONY_WEBHOOK_SECRET.encode()):
         raise HTTPException(403, "Неверный секрет вебхука")
     contact, company = _find_by_phone(db, event.phone)
     user = db.scalars(select(User).where(User.sip_extension == event.extension)).first() if event.extension else None

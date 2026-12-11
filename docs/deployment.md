@@ -22,13 +22,18 @@ cp .env.example .env
 |---|---|
 | `SECRET_KEY` | Случайная строка 48+ символов: `python3 -c "import secrets; print(secrets.token_urlsafe(48))"` |
 | `FIELD_ENCRYPTION_KEY` | Ключ шифрования телефонов: `python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`. **Храните резервную копию ключа отдельно от бэкапов БД — без него зашифрованные поля не восстановить.** |
-| `PUBLIC_BASE_URL` | Внешний адрес, например `https://crm.company.ru` (для ссылок в письмах, трекинга, КП) |
+| `BLIND_INDEX_KEY` | Ключ индекса для поиска по телефонам — случайная строка 48+ символов (как `SECRET_KEY`, но другая). Если система уже работала без него — после задания ключа выполните `docker compose exec backend python -m app.rehash_phones` |
+| `PUBLIC_BASE_URL` | Внешний адрес, например `https://crm.company.ru` (для ссылок в письмах, трекинга, КП). При `https://` cookie сессии получает флаг `Secure` |
 | `CORS_ORIGINS` | Тот же адрес |
 | `POSTGRES_PASSWORD`, `S3_SECRET_KEY` | Надёжные пароли |
 | `SMTP_*`, `MAIL_FROM` | Почтовый сервер для отправки писем |
 | `IMAP_*` | Ящик для приёма заявок (например, sales@company.ru), `IMAP_ENABLED=true` |
 | `TELEGRAM_BOT_TOKEN` | Токен бота от @BotFather |
-| `TELEPHONY_*` | Параметры АТС, `TELEPHONY_WEBHOOK_SECRET` — секрет вебхука |
+| `TELEPHONY_*` | Параметры АТС, `TELEPHONY_WEBHOOK_SECRET` — секрет вебхука (не короче 16 символов; иначе в продуктиве вебхук отключён) |
+
+При `ENV=production` система не запустится, если `SECRET_KEY`, `FIELD_ENCRYPTION_KEY` или `BLIND_INDEX_KEY`
+остались заглушками из `.env.example`, а `SECRET_KEY` короче 32 символов. О слабых `S3_SECRET_KEY` и
+`TELEPHONY_WEBHOOK_SECRET` сервер предупреждает в логе при старте.
 | `STORAGE_BACKEND`, `S3_*` | Для Yandex Object Storage: `S3_ENDPOINT_URL=https://storage.yandexcloud.net`, ключи сервисного аккаунта |
 
 Запуск:
@@ -131,7 +136,11 @@ single-replica Deployment для beat, управляемый PostgreSQL и Redi
 - Регулярно обновляйте образы (`docker compose pull && docker compose up -d --build`).
 - Ограничьте доступ к серверу по SSH-ключам, закройте все порты, кроме 443.
 - Включите 2FA для администраторов и руководителей.
-- Ключи `SECRET_KEY` и `FIELD_ENCRYPTION_KEY` храните в менеджере секретов; смена `SECRET_KEY` разлогинит всех пользователей.
+- Ключи `SECRET_KEY`, `FIELD_ENCRYPTION_KEY` и `BLIND_INDEX_KEY` храните в менеджере секретов; смена `SECRET_KEY`
+  разлогинит всех пользователей. Если `BLIND_INDEX_KEY` не задан, индекс телефонов построен на `SECRET_KEY` —
+  перед сменой `SECRET_KEY` задайте `BLIND_INDEX_KEY` и выполните `python -m app.rehash_phones`.
+- Заголовки безопасности интерфейса (CSP, `X-Frame-Options`, HSTS) задаёт `frontend/security-headers.conf`.
+  HSTS отправляется, когда TLS-прокси передаёт `X-Forwarded-Proto: https`.
 - Проводите пентест по OWASP Top 10 перед вводом в эксплуатацию (ТЗ п. 8.2) и после крупных изменений.
 
 ## 10. Нагрузочное тестирование (ТЗ п. 8.2)

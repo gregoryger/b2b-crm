@@ -50,6 +50,42 @@ def hit(key: str, limit: int, window: int = 60) -> tuple[bool, int]:
     return count <= limit, max(limit - count, 0)
 
 
+_counters: dict[str, tuple[int, float]] = {}
+
+
+def counter_incr(key: str, ttl: int) -> int:
+    """Счётчик с временем жизни (TTL отсчитывается от первого события)."""
+    try:
+        r = _redis()
+        if r is None:
+            raise redis.RedisError("no redis")
+        pipe = r.pipeline()
+        pipe.incr(key)
+        pipe.expire(key, ttl, nx=True)
+        return int(pipe.execute()[0])
+    except redis.RedisError:
+        now = time.time()
+        if len(_counters) > 10_000:  # без Redis: не даём словарю расти бесконечно
+            for k in [k for k, (_, exp) in _counters.items() if exp <= now]:
+                del _counters[k]
+        count, expires = _counters.get(key, (0, now + ttl))
+        if expires <= now:
+            count, expires = 0, now + ttl
+        _counters[key] = (count + 1, expires)
+        return count + 1
+
+
+def counter_get(key: str) -> int:
+    try:
+        r = _redis()
+        if r is None:
+            raise redis.RedisError("no redis")
+        return int(r.get(key) or 0)
+    except redis.RedisError:
+        count, expires = _counters.get(key, (0, 0.0))
+        return count if expires > time.time() else 0
+
+
 def client_ip(request: Request) -> str:
     """IP клиента: заголовок X-Real-IP выставляет nginx (клиентские значения он перезаписывает).
     Порт API наружу не публикуется, поэтому подделать заголовок в обход nginx нельзя."""

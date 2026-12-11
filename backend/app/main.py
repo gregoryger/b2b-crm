@@ -32,14 +32,17 @@ log = logging.getLogger("crm")
 DESCRIPTION = """
 REST API CRM-системы для B2B-продаж.
 
-**Аутентификация:** `POST /api/v1/auth/login` → `access_token` (15 мин) + `refresh_token` (7 дней).
-Передавайте заголовок `Authorization: Bearer <access_token>`, обновляйте токен через `POST /api/v1/auth/refresh`.
+**Аутентификация:** `POST /api/v1/auth/login` → `access_token` (15 мин) в теле ответа и refresh-токен (7 дней)
+в HttpOnly-cookie `crm_refresh` (путь `/api/v1/auth`). Передавайте заголовок `Authorization: Bearer <access_token>`,
+обновляйте токен через `POST /api/v1/auth/refresh` (cookie отправляется автоматически).
 
 **Приём лидов с сайта:** `POST /api/v1/public/leads` с заголовком `X-Api-Key` (ключ создаётся в разделе
 «Администрирование → Интеграции»).
 
 **Лимиты:** 100 запросов в минуту на пользователя, 10 попыток входа в минуту с IP, 30 заявок в минуту с IP.
 """
+
+settings.warn_about_weak_settings()
 
 app = FastAPI(
     title=f"{settings.APP_NAME} API",

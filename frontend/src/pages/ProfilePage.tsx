@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { Alert, Badge, Button, Card, Grid, Group, Modal, PasswordInput, PinInput, SimpleGrid, Stack, Switch, Text, TextInput, Title } from '@mantine/core';
 import { QRCodeSVG } from 'qrcode.react';
 import { IconBrandTelegram, IconShieldCheck } from '@tabler/icons-react';
-import { api, notifyError, notifyOk } from '@/api/client';
+import { api, notifyError, notifyOk, tokens } from '@/api/client';
 import { useAuth } from '@/auth/AuthContext';
 import { PageHeader } from '@/components/ui';
 import { ROLE_LABELS } from '@/lib/labels';
@@ -30,8 +30,10 @@ export default function ProfilePage() {
   };
   const changePassword = async () => {
     try {
-      await api.post('/auth/me/password', { current_password: cur, new_password: next });
-      notifyOk('Пароль изменён');
+      const { data } = await api.post('/auth/me/password', { current_password: cur, new_password: next });
+      // Остальные сессии завершены сервером, текущая продолжается с новым токеном
+      tokens.setAccess(data.access_token);
+      notifyOk('Пароль изменён. На других устройствах потребуется войти заново');
       setCur('');
       setNext('');
     } catch (e) {

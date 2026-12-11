@@ -19,7 +19,7 @@ CRM-система для управления продажами корпора
 Нужен Docker (Docker Desktop или Docker Engine + Compose v2).
 
 ```bash
-cp .env.example .env          # задайте SECRET_KEY, FIELD_ENCRYPTION_KEY и пароли
+cp .env.example .env          # задайте SECRET_KEY, FIELD_ENCRYPTION_KEY, BLIND_INDEX_KEY и пароли
 docker compose up -d --build
 docker compose exec backend python -m app.seed --demo   # демо-данные (или без --demo — только справочники и admin)
 ```
@@ -62,7 +62,7 @@ API-ключ для демо-формы сайта: `crm_demo_website_key_2026`.
   продукты и маржа, конструктор отчётов, экспорт в PDF/Excel/CSV, рассылка по расписанию.
 - **Администрирование**: пользователи и роли, справочники, этапы воронки, каталог, пользовательские поля,
   шаблоны КП, интеграции, журнал аудита.
-- **Безопасность**: JWT (access + refresh с ротацией), 2FA (TOTP), блокировка при переборе паролей,
+- **Безопасность**: JWT (access + refresh с ротацией в HttpOnly-cookie), 2FA (TOTP), блокировка при переборе паролей и кодов,
   шифрование телефонов в БД, разграничение данных по ролям, rate limiting, аудит.
 
 ## Стек
@@ -95,7 +95,7 @@ docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d   # бэк�
 cd frontend && npm ci && npx vite build                                 # nginx отдаёт свежую сборку
 ```
 
-Тесты (33 интеграционных теста API на отдельной БД):
+Интеграционные тесты API на отдельной БД:
 
 ```bash
 docker compose run --rm backend sh -c "pip install --user -q pytest && python -m pytest -q"

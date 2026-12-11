@@ -1,21 +1,25 @@
+import hashlib
 from datetime import timedelta
 
 import jwt
 import pyotp
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from app.api.deps import client_ip, get_current_user
 from app.core.config import settings
 from app.core.permissions import permissions_for
 from app.core.security import (
+    burn_password_check,
     create_2fa_token,
     create_access_token,
     create_refresh_token,
     decode_token,
     hash_password,
     random_token,
+    token_matches_password,
+    totp_match_counter,
     validate_password_strength,
     verify_password,
 )
@@ -26,6 +30,7 @@ from app.schemas.users import (
     LoginIn,
     MeOut,
     PasswordChange,
+    PasswordChanged,
     ProfileUpdate,
     RefreshIn,
     TokenOut,
@@ -40,98 +45,181 @@ router = APIRouter(prefix="/auth", tags=["Аутентификация"])
 
 MAX_FAILED = 5
 LOCK_MINUTES = 15
+LOCKED_MESSAGE = "Слишком много неудачных попыток. Учётная запись временно заблокирована на 15 минут"
+
+# Refresh-токен живёт только в HttpOnly-cookie: JavaScript страницы (а значит, и XSS) его не видит
+REFRESH_COOKIE = "crm_refresh"
+REFRESH_COOKIE_PATH = "/api/v1/auth"
 
 
-def _issue_tokens(db: Session, user: User, request: Request) -> TokenOut:
+def _set_refresh_cookie(response: Response, token: str) -> None:
+    response.set_cookie(REFRESH_COOKIE, token, max_age=settings.REFRESH_TOKEN_DAYS * 86400, path=REFRESH_COOKIE_PATH,
+                        httponly=True, secure=settings.refresh_cookie_secure, samesite="strict")
+
+
+def _clear_refresh_cookie(response: Response) -> None:
+    response.delete_cookie(REFRESH_COOKIE, path=REFRESH_COOKIE_PATH, httponly=True,
+                           secure=settings.refresh_cookie_secure, samesite="strict")
+
+
+def _issue_tokens(db: Session, user: User, request: Request, response: Response) -> TokenOut:
     refresh, jti, expires = create_refresh_token(user.id)
     db.add(RefreshToken(user_id=user.id, jti=jti, expires_at=expires,
                         user_agent=(request.headers.get("user-agent") or "")[:500], ip=client_ip(request)))
     user.last_login = utcnow()
     user.failed_logins = 0
     user.locked_until = None
-    return TokenOut(access_token=create_access_token(user.id, user.role), refresh_token=refresh)
+    _set_refresh_cookie(response, refresh)
+    return TokenOut(access_token=create_access_token(user.id, user.role, user.password_hash))
+
+
+def _revoke_all_sessions(db: Session, user_id: int) -> None:
+    db.execute(update(RefreshToken).where(RefreshToken.user_id == user_id, RefreshToken.revoked.is_(False))
+               .values(revoked=True))
+
+
+def drop_all_sessions(db: Session, user_id: int) -> None:
+    """Завершить все сессии после смены или сброса пароля.
+
+    Токены удаляются, а не помечаются отозванными: другое устройство, предъявив старый токен, получит
+    обычный отказ, а не сработает защита от кражи, которая отозвала бы и новую сессию.
+    """
+    db.execute(delete(RefreshToken).where(RefreshToken.user_id == user_id))
+
+
+def _register_failure(user: User) -> None:
+    user.failed_logins += 1
+    if user.failed_logins >= MAX_FAILED:
+        user.locked_until = utcnow() + timedelta(minutes=LOCK_MINUTES)
+
+
+def _is_locked(user: User) -> bool:
+    return bool(user.locked_until and user.locked_until > utcnow())
+
+
+# Неизвестные email «блокируются» так же, как настоящие учётные записи: иначе по ответу 423
+# можно было бы узнать, какие адреса зарегистрированы в системе
+def _unknown_key(email: str) -> str:
+    return "authfail:" + hashlib.sha256(email.encode()).hexdigest()[:32]
+
+
+def _unknown_email_locked(email: str) -> bool:
+    from app.core.ratelimit import counter_get
+
+    return counter_get(_unknown_key(email)) >= MAX_FAILED
+
+
+def _unknown_email_failed(email: str) -> None:
+    from app.core.ratelimit import counter_incr
+
+    counter_incr(_unknown_key(email), LOCK_MINUTES * 60)
 
 
 @router.post("/login", response_model=TokenOut, summary="Вход по email и паролю")
-def login(data: LoginIn, request: Request, db: Session = Depends(get_db)):
-    user = db.scalars(select(User).where(User.email == data.email.lower())).first()
-    now = utcnow()
-    if user and user.locked_until and user.locked_until > now:
-        raise HTTPException(status.HTTP_423_LOCKED,
-                            "Слишком много неудачных попыток. Учётная запись временно заблокирована на 15 минут")
-    if user is None or not verify_password(data.password, user.password_hash):
-        if user:
-            user.failed_logins += 1
-            if user.failed_logins >= MAX_FAILED:
-                user.locked_until = now + timedelta(minutes=LOCK_MINUTES)
-            audit(db, user, "login_failed", f"Неудачная попытка входа: {data.email}", request=request)
-            db.commit()
+def login(data: LoginIn, request: Request, response: Response, db: Session = Depends(get_db)):
+    email = data.email.lower()
+    user = db.scalars(select(User).where(User.email == email)).first()
+    if user is None:
+        burn_password_check(data.password)  # одинаковое время ответа для существующих и несуществующих адресов
+        if _unknown_email_locked(email):
+            raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
+        _unknown_email_failed(email)
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный email или пароль")
+    if _is_locked(user):
+        burn_password_check(data.password)
+        raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
+    if not verify_password(data.password, user.password_hash):
+        _register_failure(user)
+        audit(db, user, "login_failed", f"Неудачная попытка входа: {data.email}", request=request)
+        db.commit()
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Неверный email или пароль")
     if not user.is_active:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Учётная запись заблокирована администратором")
     if user.totp_enabled:
-        return TokenOut(two_factor_required=True, two_factor_token=create_2fa_token(user.id))
-    tokens = _issue_tokens(db, user, request)
+        return TokenOut(two_factor_required=True, two_factor_token=create_2fa_token(user.id, user.password_hash))
+    tokens = _issue_tokens(db, user, request, response)
     audit(db, user, "login", "Вход в систему", request=request)
     db.commit()
     return tokens
 
 
 @router.post("/2fa", response_model=TokenOut, summary="Второй шаг входа: код из приложения-аутентификатора")
-def login_2fa(data: TwoFactorIn, request: Request, db: Session = Depends(get_db)):
+def login_2fa(data: TwoFactorIn, request: Request, response: Response, db: Session = Depends(get_db)):
     try:
         payload = decode_token(data.token, "2fa")
     except jwt.InvalidTokenError:
         raise HTTPException(401, "Сессия входа истекла, войдите заново")
-    user = db.get(User, int(payload["sub"]))
-    if user is None or not user.is_active or not user.totp_secret:
-        raise HTTPException(401, "Неверный код")
-    if not pyotp.TOTP(user.totp_secret).verify(data.code.strip(), valid_window=1):
-        user.failed_logins += 1
-        if user.failed_logins >= MAX_FAILED:
-            user.locked_until = utcnow() + timedelta(minutes=LOCK_MINUTES)
+    # Блокировка строки: два параллельных запроса с одним кодом не пройдут оба
+    user = db.get(User, int(payload["sub"]), with_for_update=True)
+    if (user is None or not user.is_active or not user.totp_enabled or not user.totp_secret
+            or not token_matches_password(payload, user.password_hash)):
+        raise HTTPException(401, "Сессия входа истекла, войдите заново")
+    if _is_locked(user):
+        raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
+    counter = totp_match_counter(user.totp_secret, data.code, user.totp_last_counter)
+    if counter is None:
+        _register_failure(user)
         audit(db, user, "login_failed", "Неверный код 2FA", request=request)
         db.commit()
         raise HTTPException(401, "Неверный код")
-    tokens = _issue_tokens(db, user, request)
+    user.totp_last_counter = counter
+    tokens = _issue_tokens(db, user, request, response)
     audit(db, user, "login", "Вход в систему (2FA)", request=request)
     db.commit()
     return tokens
 
 
 @router.post("/refresh", response_model=TokenOut, summary="Обновление access-токена (ротация refresh)")
-def refresh(data: RefreshIn, request: Request, db: Session = Depends(get_db)):
+def refresh(request: Request, response: Response, data: RefreshIn | None = None,
+            crm_refresh: str | None = Cookie(default=None, include_in_schema=False),
+            db: Session = Depends(get_db)):
+    # Токен берётся из HttpOnly-cookie; в теле запроса принимается для перехода со старой версии интерфейса
+    token = crm_refresh or (data.refresh_token if data else None)
     try:
-        payload = decode_token(data.refresh_token, "refresh")
+        if not token:
+            raise jwt.InvalidTokenError("no token")
+        payload = decode_token(token, "refresh")
     except jwt.InvalidTokenError:
-        raise HTTPException(401, "Сессия истекла, войдите заново")
-    row = db.scalars(select(RefreshToken).where(RefreshToken.jti == payload["jti"])).first()
+        _clear_refresh_cookie(response)
+        raise HTTPException(401, "Сессия истекла, войдите заново", headers=_cleared_cookie_headers(response))
+    row = db.scalars(select(RefreshToken).where(RefreshToken.jti == payload["jti"]).with_for_update()).first()
     if row is None or row.revoked:
         if row is not None:
             # Повторное использование отозванного токена — признак кражи: отзываем все сессии
-            for t in db.scalars(select(RefreshToken).where(RefreshToken.user_id == row.user_id)):
-                t.revoked = True
+            _revoke_all_sessions(db, row.user_id)
             db.commit()
-        raise HTTPException(401, "Сессия истекла, войдите заново")
+        _clear_refresh_cookie(response)
+        raise HTTPException(401, "Сессия истекла, войдите заново", headers=_cleared_cookie_headers(response))
     user = db.get(User, row.user_id)
     if user is None or not user.is_active:
-        raise HTTPException(401, "Учётная запись заблокирована")
+        _clear_refresh_cookie(response)
+        raise HTTPException(401, "Учётная запись заблокирована", headers=_cleared_cookie_headers(response))
     row.revoked = True
-    tokens = _issue_tokens(db, user, request)
+    tokens = _issue_tokens(db, user, request, response)
     db.commit()
     return tokens
 
 
+def _cleared_cookie_headers(response: Response) -> dict[str, str]:
+    """HTTPException не несёт заголовки объекта Response — передаём удаление cookie явно."""
+    return {"set-cookie": response.headers["set-cookie"]}
+
+
 @router.post("/logout", summary="Выход (отзыв refresh-токена)")
-def logout(data: RefreshIn, db: Session = Depends(get_db)):
-    try:
-        payload = decode_token(data.refresh_token, "refresh")
-        row = db.scalars(select(RefreshToken).where(RefreshToken.jti == payload["jti"])).first()
-        if row:
-            row.revoked = True
-            db.commit()
-    except jwt.InvalidTokenError:
-        pass
+def logout(response: Response, data: RefreshIn | None = None,
+           crm_refresh: str | None = Cookie(default=None, include_in_schema=False),
+           db: Session = Depends(get_db)):
+    token = crm_refresh or (data.refresh_token if data else None)
+    if token:
+        try:
+            payload = decode_token(token, "refresh")
+            row = db.scalars(select(RefreshToken).where(RefreshToken.jti == payload["jti"])).first()
+            if row:
+                row.revoked = True
+                db.commit()
+        except jwt.InvalidTokenError:
+            pass
+    _clear_refresh_cookie(response)
     return {"detail": "ok"}
 
 
@@ -155,9 +243,10 @@ def update_me(data: ProfileUpdate, user: User = Depends(get_current_user), db: S
     return me_out(user)
 
 
-@router.post("/me/password", summary="Смена пароля")
-def change_password(data: PasswordChange, request: Request, user: User = Depends(get_current_user),
-                    db: Session = Depends(get_db)):
+@router.post("/me/password", response_model=PasswordChanged,
+             summary="Смена пароля (все остальные сессии завершаются)")
+def change_password(data: PasswordChange, request: Request, response: Response,
+                    user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if not verify_password(data.current_password, user.password_hash):
         raise HTTPException(400, "Текущий пароль указан неверно")
     err = validate_password_strength(data.new_password)
@@ -165,16 +254,24 @@ def change_password(data: PasswordChange, request: Request, user: User = Depends
         raise HTTPException(422, err)
     user.password_hash = hash_password(data.new_password)
     user.must_change_password = False
+    # Все ранее выданные токены (в том числе на других устройствах) перестают действовать: access-токены
+    # привязаны к отпечатку пароля, refresh-токены отзываются. Текущая сессия получает новую пару токенов
+    drop_all_sessions(db, user.id)
+    tokens = _issue_tokens(db, user, request, response)
     audit(db, user, "password_change", "Смена пароля", entity="user", entity_id=user.id, request=request)
     db.commit()
-    return {"detail": "Пароль изменён"}
+    return PasswordChanged(detail="Пароль изменён", access_token=tokens.access_token)
 
 
 @router.post("/me/2fa/setup", response_model=TotpSetupOut, summary="Начать подключение 2FA")
 def totp_setup(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if user.totp_enabled:
+        # Иначе укравший токен мог бы «перенастроить» 2FA и тем самым отключить её без кода
+        raise HTTPException(400, "Двухфакторная аутентификация уже включена. Чтобы перенастроить её, "
+                                 "сначала отключите 2FA кодом из приложения")
     secret = pyotp.random_base32()
     user.totp_secret = secret
-    user.totp_enabled = False
+    user.totp_last_counter = None
     db.commit()
     url = pyotp.TOTP(secret).provisioning_uri(name=user.email, issuer_name=settings.APP_NAME)
     return TotpSetupOut(secret=secret, otpauth_url=url)
@@ -183,8 +280,12 @@ def totp_setup(user: User = Depends(get_current_user), db: Session = Depends(get
 @router.post("/me/2fa/enable", summary="Подтвердить подключение 2FA кодом")
 def totp_enable(data: TotpCodeIn, request: Request, user: User = Depends(get_current_user),
                 db: Session = Depends(get_db)):
-    if not user.totp_secret or not pyotp.TOTP(user.totp_secret).verify(data.code.strip(), valid_window=1):
+    if user.totp_enabled:
+        raise HTTPException(400, "Двухфакторная аутентификация уже включена")
+    counter = totp_match_counter(user.totp_secret, data.code, user.totp_last_counter)
+    if counter is None:
         raise HTTPException(400, "Неверный код")
+    user.totp_last_counter = counter
     user.totp_enabled = True
     audit(db, user, "2fa_enabled", "Включена двухфакторная аутентификация", request=request)
     db.commit()
@@ -194,10 +295,11 @@ def totp_enable(data: TotpCodeIn, request: Request, user: User = Depends(get_cur
 @router.post("/me/2fa/disable", summary="Отключить 2FA")
 def totp_disable(data: TotpCodeIn, request: Request, user: User = Depends(get_current_user),
                  db: Session = Depends(get_db)):
-    if user.totp_enabled and not pyotp.TOTP(user.totp_secret).verify(data.code.strip(), valid_window=1):
+    if user.totp_enabled and totp_match_counter(user.totp_secret, data.code, user.totp_last_counter) is None:
         raise HTTPException(400, "Неверный код")
     user.totp_enabled = False
     user.totp_secret = None
+    user.totp_last_counter = None
     audit(db, user, "2fa_disabled", "Отключена двухфакторная аутентификация", request=request)
     db.commit()
     return {"detail": "Двухфакторная аутентификация отключена"}
