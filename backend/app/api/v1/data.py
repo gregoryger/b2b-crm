@@ -15,7 +15,7 @@ from app.core.security import normalize_phone, phone_hash
 from app.db.session import get_db
 from app.models import Company, Contact, Deal, DictionaryItem, Lead, User
 from app.services import access
-from app.services.common import validate_inn
+from app.services.common import contains, id_in_any, starts_with, validate_inn
 from app.services.documents import rows_csv, rows_xlsx
 from app.services.journal import audit, log_activity
 from app.services.money import fmt_money
@@ -49,17 +49,38 @@ STATUS_ALIASES = {"потенциальный": "prospect", "активный": 
                   "партнёр": "partner", "партнер": "partner"}
 
 
+MAX_IMPORT_MB = 20
+
+
+def _too_many_rows():
+    return HTTPException(422, f"Не более {MAX_ROWS} строк за один импорт")
+
+
 def _read_table(file: UploadFile) -> list[dict]:
-    data = file.file.read(20 * 1024 * 1024)
+    data = file.file.read(MAX_IMPORT_MB * 1024 * 1024 + 1)
+    if len(data) > MAX_IMPORT_MB * 1024 * 1024:
+        # Раньше файл молча обрезался на 20 МБ — и импортировалась только часть строк
+        raise HTTPException(413, f"Файл больше {MAX_IMPORT_MB} МБ — разделите его на несколько частей")
     name = (file.filename or "").lower()
     rows: list[list] = []
     if name.endswith((".xlsx", ".xlsm")):
+        from zipfile import BadZipFile
+
         from openpyxl import load_workbook
 
-        wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        try:
+            wb = load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        except (BadZipFile, KeyError, ValueError, OSError):
+            raise HTTPException(422, "Не удалось прочитать файл Excel — сохраните его заново в формате .xlsx")
         ws = wb.active
         for r in ws.iter_rows(values_only=True):
-            rows.append(["" if v is None else str(v).strip() for v in r])
+            row = ["" if v is None else str(v).strip() for v in r]
+            if any(row):
+                rows.append(row)
+            if len(rows) > MAX_ROWS + 1:  # не читаем весь лист, если строк заведомо больше лимита
+                wb.close()
+                raise _too_many_rows()
+        wb.close()
     elif name.endswith((".csv", ".txt")):
         text = None
         for enc in ("utf-8-sig", "cp1251"):
@@ -70,7 +91,10 @@ def _read_table(file: UploadFile) -> list[dict]:
                 continue
         if text is None:
             raise HTTPException(422, "Не удалось определить кодировку файла")
-        dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t") if text.strip() else csv.excel
+        try:
+            dialect = csv.Sniffer().sniff(text[:4096], delimiters=";,\t") if text.strip() else csv.excel
+        except csv.Error:  # одна колонка или нестандартный файл — разделитель не определить
+            dialect = csv.excel
         rows = [[c.strip() for c in r] for r in csv.reader(io.StringIO(text), dialect)]
     else:
         raise HTTPException(422, "Поддерживаются файлы CSV и Excel (.xlsx)")
@@ -78,7 +102,7 @@ def _read_table(file: UploadFile) -> list[dict]:
     if len(rows) < 2:
         raise HTTPException(422, "Файл пуст или содержит только заголовок")
     if len(rows) > MAX_ROWS + 1:
-        raise HTTPException(422, f"Не более {MAX_ROWS} строк за один импорт")
+        raise _too_many_rows()
     headers = [h.lower().strip() for h in rows[0]]
     return [{h: (r[i] if i < len(r) else "") for i, h in enumerate(headers)} for r in rows[1:]]
 
@@ -125,6 +149,8 @@ def import_companies(
     for kind in ("industry", "region", "client_type"):
         dicts[kind] = {i.name.lower(): i.id for i in db.scalars(select(DictionaryItem).where(DictionaryItem.kind == kind))}
     managers = {u.email.lower(): u.id for u in db.scalars(select(User).where(User.is_active.is_(True)))}
+    if default_manager_id and default_manager_id not in managers.values():
+        raise HTTPException(422, "Ответственный по умолчанию не найден или заблокирован")
     manager_default = default_manager_id or user.id
     stats = {"created": 0, "updated": 0, "skipped": 0, "contacts": 0, "errors": []}
 
@@ -183,7 +209,11 @@ def import_companies(
             log_activity(db, type="created", title="Компания импортирована", object_type="company",
                          object_id=company.id, user=user, company_id=company.id)
             stats["created"] += 1
-        if rec.get("contact_name"):
+        if rec.get("contact_name") and existing is not None and db.scalar(
+                select(Contact.id).where(Contact.company_id == company.id, Contact.deleted_at.is_(None),
+                                         func.lower(Contact.full_name) == " ".join(rec["contact_name"].split()).lower())):
+            pass  # повторный импорт: такой контакт у компании уже есть — не дублируем
+        elif rec.get("contact_name"):
             parts = rec["contact_name"].split()
             last, first = (parts + ["—", "—"])[:2]
             middle = " ".join(parts[2:]) or None
@@ -289,12 +319,11 @@ def export_companies(
 @router.get("/search", summary="Глобальный поиск: компании, контакты, сделки, лиды (название, ИНН, телефон, ФИО)")
 def global_search(q: str = Query(min_length=2), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     q = q.strip()
-    like = f"%{q.lower()}%"
     res: dict[str, list] = {"companies": [], "contacts": [], "deals": [], "leads": []}
     comp = access.scope_companies(select(Company).where(Company.deleted_at.is_(None), search_clause(q)), user)
     res["companies"] = [{"id": c.id, "title": c.name, "subtitle": f"ИНН {c.inn}" if c.inn else (c.region.name if c.region else "")}
                         for c in db.scalars(comp.limit(7)).unique()]
-    cconds = [func.lower(Contact.full_name).like(like), func.lower(func.coalesce(Contact.email, "")).like(like)]
+    cconds = [contains(Contact.full_name, q), contains(Contact.email, q)]
     if (n := normalize_phone(q)) and len(n) >= 6:
         cconds += [Contact.phone_mobile_hash == phone_hash(q), Contact.phone_work_hash == phone_hash(q)]
     cont = access.scope_contacts(select(Contact).where(Contact.deleted_at.is_(None), or_(*cconds)), user)
@@ -302,13 +331,14 @@ def global_search(q: str = Query(min_length=2), user: User = Depends(get_current
                         "subtitle": " · ".join(x for x in (c.position, c.company.name if c.company else None) if x)}
                        for c in db.scalars(cont.limit(7)).unique()]
     if has_perm(user.role, "deals.view"):
-        deals = access.scope_deals(select(Deal).where(Deal.deleted_at.is_(None), or_(
-            func.lower(Deal.title).like(like), Deal.company_id.in_(select(Company.id).where(search_clause(q))))), user)
+        deals = access.scope_deals(select(Deal).where(Deal.deleted_at.is_(None), id_in_any(
+            Deal.id, select(Deal.id).where(contains(Deal.title, q)),
+            select(Deal.id).where(Deal.company_id.in_(select(Company.id).where(search_clause(q)))))), user)
         res["deals"] = [{"id": d.id, "title": d.title,
                          "subtitle": f"{d.stage.name} · {fmt_money(d.amount, d.currency).replace(',00', '')}"}
                         for d in db.scalars(deals.limit(7)).unique()]
-    lconds = [func.lower(Lead.title).like(like), func.lower(func.coalesce(Lead.company_name, "")).like(like),
-              func.lower(func.coalesce(Lead.contact_name, "")).like(like), Lead.inn.like(f"{q}%")]
+    lconds = [contains(Lead.title, q), contains(Lead.company_name, q),
+              contains(Lead.contact_name, q), starts_with(Lead.inn, q)]
     if (n := normalize_phone(q)) and len(n) >= 6:
         lconds.append(Lead.phone_hash == phone_hash(q))
     leads = access.scope_leads(select(Lead).where(Lead.deleted_at.is_(None), or_(*lconds)), user)

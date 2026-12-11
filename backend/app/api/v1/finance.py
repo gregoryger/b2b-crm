@@ -6,7 +6,7 @@ from xml.etree import ElementTree as ET
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
-from sqlalchemy import func, or_, select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import require
@@ -25,7 +25,7 @@ from app.schemas.documents import (
     PaymentIn,
 )
 from app.services import access
-from app.services.common import get_setting, next_number, paginate
+from app.services.common import contains, get_setting, next_number, paginate
 from app.services.documents import act_pdf, invoice_pdf
 from app.services.journal import audit, log_activity
 from app.services.currencies import currency_rates, to_rubles
@@ -61,9 +61,8 @@ def list_invoices(
 ):
     stmt = access.scope_invoices(select(Invoice), user)
     if q:
-        like = f"%{q.lower()}%"
-        stmt = stmt.where(or_(func.lower(Invoice.number).like(like),
-                              Invoice.company_id.in_(select(Company.id).where(func.lower(Company.name).like(like)))))
+        stmt = stmt.where(or_(contains(Invoice.number, q),
+                              Invoice.company_id.in_(select(Company.id).where(contains(Company.name, q)))))
     if status:
         stmt = stmt.where(Invoice.status.in_(status))
     if overdue:
@@ -233,9 +232,7 @@ def invoice_pdf_view(invoice_id: int, download: bool = False, user: User = Depen
 @router.get("/acts", response_model=Page[ActOut])
 def list_acts(company_id: int | None = None, deal_id: int | None = None, page: int = 1, page_size: int = 25,
               user: User = Depends(require("finance.view")), db: Session = Depends(get_db)):
-    stmt = select(Act)
-    if user.role == "manager":
-        stmt = stmt.where(Act.invoice_id.in_(select(Invoice.id).where(Invoice.owner_id == user.id)))
+    stmt = access.scope_acts(select(Act), user)
     if company_id:
         stmt = stmt.where(Act.company_id == company_id)
     if deal_id:
@@ -296,9 +293,10 @@ def act_pdf_view(act_id: int, download: bool = False, user: User = Depends(requi
 def export_1c(date_from: date, date_to: date, only_new: bool = True, request: Request = None,
               user: User = Depends(require("finance.edit")), db: Session = Depends(get_db)):
     profile = get_setting(db, "company_profile")
-    inv_q = select(Invoice).where(Invoice.issued_at >= date_from, Invoice.issued_at <= date_to,
-                                  Invoice.status != "canceled")
-    act_q = select(Act).where(Act.act_date >= date_from, Act.act_date <= date_to)
+    # Менеджер выгружает только свои документы — как в списках счетов и актов
+    inv_q = access.scope_invoices(select(Invoice).where(Invoice.issued_at >= date_from, Invoice.issued_at <= date_to,
+                                                        Invoice.status != "canceled"), user)
+    act_q = access.scope_acts(select(Act).where(Act.act_date >= date_from, Act.act_date <= date_to), user)
     if only_new:
         inv_q = inv_q.where(Invoice.exported_1c_at.is_(None))
         act_q = act_q.where(Act.exported_1c_at.is_(None))

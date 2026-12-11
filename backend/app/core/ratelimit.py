@@ -1,4 +1,7 @@
-"""Ограничение частоты запросов (rate limiting) — фиксированное окно в Redis.
+"""Ограничение частоты запросов (rate limiting) — скользящее окно в Redis.
+
+Счёт ведётся по минутным интервалам, а оценка за последние 60 секунд — как сумма текущего интервала
+и доли предыдущего. В отличие от фиксированного окна, на стыке минут нельзя сделать вдвое больше запросов.
 
 По умолчанию 100 запросов в минуту на пользователя (или IP для анонимных запросов),
 для входа в систему и публичного приёма лидов — строже, для защиты от перебора и спама.
@@ -17,7 +20,9 @@ from app.core.config import settings
 log = logging.getLogger(__name__)
 
 _client: redis.Redis | None = None
-_memory: dict[str, tuple[int, int]] = {}
+# Запасной счётчик в памяти процесса: ключ -> (номер интервала, запросов в нём, запросов в предыдущем)
+_memory: dict[str, tuple[int, int, int]] = {}
+_fallback_warned = False
 
 
 def _redis() -> redis.Redis | None:
@@ -30,24 +35,50 @@ def _redis() -> redis.Redis | None:
     return _client
 
 
+def _memory_hit(key: str, bucket: int) -> tuple[int, int]:
+    """Счёт в памяти, если Redis недоступен (деградация, но без отказа в обслуживании)."""
+    global _fallback_warned
+    if not _fallback_warned:
+        log.warning("Redis недоступен — лимиты запросов считаются в памяти каждого процесса")
+        _fallback_warned = True
+    if len(_memory) > 10_000:
+        for k in [k for k, (b, _, _) in _memory.items() if b < bucket - 1]:
+            del _memory[k]
+    prev_bucket, cur, prev = _memory.get(key, (bucket, 0, 0))
+    if prev_bucket == bucket:
+        cur += 1
+    elif prev_bucket == bucket - 1:
+        cur, prev = 1, cur
+    else:
+        cur, prev = 1, 0
+    _memory[key] = (bucket, cur, prev)
+    return cur, prev
+
+
 def hit(key: str, limit: int, window: int = 60) -> tuple[bool, int]:
-    """Возвращает (разрешено, осталось)."""
-    bucket = int(time.time() // window)
-    full = f"rl:{key}:{bucket}"
+    """Учитывает запрос и возвращает (разрешено, осталось)."""
+    now = time.time()
+    bucket = int(now // window)
+    elapsed = (now % window) / window
+    current_key, previous_key = f"rl:{key}:{bucket}", f"rl:{key}:{bucket - 1}"
     try:
         r = _redis()
         if r is None:
             raise redis.RedisError("no redis")
         pipe = r.pipeline()
-        pipe.incr(full)
-        pipe.expire(full, window + 5)
-        count = pipe.execute()[0]
+        pipe.incr(current_key)
+        pipe.expire(current_key, window * 2 + 5)
+        pipe.get(previous_key)
+        current, _, previous = pipe.execute()
+        previous = int(previous or 0)
+        effective_limit = limit
     except redis.RedisError:
-        # Redis недоступен — считаем в памяти процесса (деградация, но без отказа в обслуживании)
-        prev_bucket, count = _memory.get(key, (bucket, 0))
-        count = count + 1 if prev_bucket == bucket else 1
-        _memory[key] = (bucket, count)
-    return count <= limit, max(limit - count, 0)
+        current, previous = _memory_hit(key, bucket)
+        # Без общего счётчика запросы одного пользователя расходятся по воркерам uvicorn:
+        # делим лимит на число воркеров, чтобы суммарно он оставался прежним
+        effective_limit = max(1, -(-limit // max(settings.WEB_WORKERS, 1)))
+    estimated = current + previous * (1 - elapsed)
+    return estimated <= effective_limit, max(int(effective_limit - estimated), 0)
 
 
 _counters: dict[str, tuple[int, float]] = {}
@@ -84,6 +115,16 @@ def counter_get(key: str) -> int:
     except redis.RedisError:
         count, expires = _counters.get(key, (0, 0.0))
         return count if expires > time.time() else 0
+
+
+def counter_reset(key: str) -> None:
+    _counters.pop(key, None)
+    try:
+        r = _redis()
+        if r is not None:
+            r.delete(key)
+    except redis.RedisError:
+        pass
 
 
 def client_ip(request: Request) -> str:

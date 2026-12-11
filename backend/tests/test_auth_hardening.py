@@ -31,7 +31,7 @@ def _auth(token: str) -> dict:
 
 
 def _enable_2fa(browser: TestClient, token: str) -> str:
-    secret = browser.post(f"{API}/auth/me/2fa/setup", headers=_auth(token)).json()["secret"]
+    secret = browser.post(f"{API}/auth/me/2fa/setup", headers=_auth(token), json={"password": PASSWORD}).json()["secret"]
     r = browser.post(f"{API}/auth/me/2fa/enable", headers=_auth(token), json={"code": pyotp.TOTP(secret).now()})
     assert r.status_code == 200, r.text
     return secret
@@ -49,9 +49,10 @@ def test_2fa_setup_cannot_silently_disable_enabled_2fa(admin):
     token = _login(b, "hard-setup@demo.ru", "10.20.0.1").json()["access_token"]
     _enable_2fa(b, token)
     # «Перенастройка» без кода раньше сбрасывала totp_enabled — теперь запрещена
-    assert b.post(f"{API}/auth/me/2fa/setup", headers=_auth(token)).status_code == 400
+    assert b.post(f"{API}/auth/me/2fa/setup", headers=_auth(token), json={"password": PASSWORD}).status_code == 400
     assert b.get(f"{API}/auth/me", headers=_auth(token)).json()["totp_enabled"] is True
-    assert b.post(f"{API}/auth/me/2fa/disable", headers=_auth(token), json={"code": "000000"}).status_code == 400
+    r = b.post(f"{API}/auth/me/2fa/disable", headers=_auth(token), json={"code": "000000", "password": PASSWORD})
+    assert r.status_code == 400
     r = _login(b, "hard-setup@demo.ru", "10.20.0.2").json()
     assert r["two_factor_required"] is True
 
@@ -207,3 +208,30 @@ def test_phone_index_uses_separate_key(monkeypatch, manager):
     assert any(i["id"] == c["id"] for i in found)
     monkeypatch.undo()
     rehash()  # вернуть индексы к ключу по умолчанию для остальных тестов
+
+
+def test_2fa_changes_require_password(admin):
+    """Украденной сессии недостаточно, чтобы включить 2FA (и заблокировать владельца) или отключить её."""
+    b = _browser()
+    _create_user(admin, "hard-2fa-pwd@demo.ru")
+    token = _login(b, "hard-2fa-pwd@demo.ru", "10.26.0.1").json()["access_token"]
+    assert b.post(f"{API}/auth/me/2fa/setup", headers=_auth(token), json={}).status_code == 422
+    assert b.post(f"{API}/auth/me/2fa/setup", headers=_auth(token), json={"password": "wrong"}).status_code == 400
+    secret = _enable_2fa(b, token)
+    code = _next_code(secret)
+    r = b.post(f"{API}/auth/me/2fa/disable", headers=_auth(token), json={"code": code, "password": "wrong"})
+    assert r.status_code == 400 and r.json()["detail"] == "Неверный пароль"
+    assert b.get(f"{API}/auth/me", headers=_auth(token)).json()["totp_enabled"] is True
+    r = b.post(f"{API}/auth/me/2fa/disable", headers=_auth(token), json={"code": code, "password": PASSWORD})
+    assert r.status_code == 200
+    assert b.get(f"{API}/auth/me", headers=_auth(token)).json()["totp_enabled"] is False
+
+
+def test_password_guessing_via_2fa_setup_locks_account(admin):
+    b = _browser()
+    _create_user(admin, "hard-2fa-guess@demo.ru")
+    token = _login(b, "hard-2fa-guess@demo.ru", "10.27.0.1").json()["access_token"]
+    for _ in range(5):
+        b.post(f"{API}/auth/me/2fa/setup", headers=_auth(token), json={"password": "guess"})
+    r = b.post(f"{API}/auth/me/2fa/setup", headers=_auth(token), json={"password": PASSWORD})
+    assert r.status_code == 423

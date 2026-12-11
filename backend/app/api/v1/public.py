@@ -1,13 +1,17 @@
 """Публичные эндпоинты: приём лидов с сайта, трекинг-пиксель, онлайн-просмотр и согласование КП."""
 import base64
 import hashlib
+from datetime import date, datetime
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
+from app.core.ratelimit import client_ip
 from app.db.base import utcnow
 from app.db.session import get_db
 from app.models import ApiKey, EmailMessage, Proposal
@@ -83,11 +87,23 @@ def tracking_pixel(token: str, db: Session = Depends(get_db)):
                     headers={"Cache-Control": "no-cache, no-store, must-revalidate", "Pragma": "no-cache"})
 
 
-def _get_public(db: Session, token: str) -> Proposal:
-    p = db.scalars(select(Proposal).where(Proposal.tracking_token == token)).first()
+def _get_public(db: Session, token: str, *, for_update: bool = False) -> Proposal:
+    stmt = select(Proposal).where(Proposal.tracking_token == token)
+    if for_update:
+        stmt = stmt.with_for_update(of=Proposal)  # связи КП подгружаются JOIN-ом — блокируем только само КП
+    p = db.scalars(stmt).first()
     if p is None or p.status == "draft":
         raise HTTPException(404, "Предложение не найдено")
     return p
+
+
+def _local_today() -> date:
+    return datetime.now(ZoneInfo(settings.TIMEZONE)).date()
+
+
+def _is_expired(p: Proposal) -> bool:
+    """Срок действия истёк (день valid_until включительно — ещё действует)."""
+    return p.valid_until is not None and p.valid_until < _local_today()
 
 
 @router.get("/public/proposals/{token}", summary="Онлайн-версия КП для клиента")
@@ -112,6 +128,7 @@ def public_proposal(token: str, db: Session = Depends(get_db)):
         "manager": {"name": p.owner.full_name, "phone": p.owner.phone, "email": p.owner.email,
                     "position": p.owner.position} if p.owner else None,
         "client_comment": p.client_comment, "decided_at": p.decided_at,
+        "expired": _is_expired(p) and p.status not in ("approved", "rejected"),
     }
 
 
@@ -124,17 +141,20 @@ def public_proposal_pdf(token: str, db: Session = Depends(get_db)):
 
 @router.post("/public/proposals/{token}/decision", summary="Клиент согласует или отклоняет КП")
 def public_decision(token: str, data: PublicDecision, request: Request, db: Session = Depends(get_db)):
-    p = _get_public(db, token)
+    # Блокировка строки: два одновременных нажатия (или две вкладки) не запишут два решения
+    p = _get_public(db, token, for_update=True)
     if p.status in ("approved", "rejected"):
         raise HTTPException(400, "Решение по предложению уже принято")
+    if _is_expired(p):
+        raise HTTPException(400, "Срок действия предложения истёк. Свяжитесь с менеджером — он подготовит "
+                                 "актуальное предложение")
     p.status = data.decision
     p.decided_at = utcnow()
     p.client_comment = data.comment
     label = "согласовал" if data.decision == "approved" else "отклонил"
     log_activity(db, type="proposal", title=f"Клиент {label} КП {p.number}", body=data.comment,
                  object_type="deal" if p.deal_id else "company", object_id=p.deal_id or p.company_id or 0,
-                 deal_id=p.deal_id, company_id=p.company_id, meta={"proposal_id": p.id, "ip": request.client.host
-                                                                   if request.client else None},
+                 deal_id=p.deal_id, company_id=p.company_id, meta={"proposal_id": p.id, "ip": client_ip(request)},
                  touch_company=True)
     notify(db, p.owner_id, f"{'✅' if data.decision == 'approved' else '❌'} Клиент {label} КП {p.number}",
            (p.company.name if p.company else "") + (f": {data.comment}" if data.comment else ""),

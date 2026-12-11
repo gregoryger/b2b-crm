@@ -1,0 +1,11 @@
+# Линтер Python (запускается в CI: ruff check .)
+line-length = 120
+target-version = "py312"
+
+[lint]
+# E9 — синтаксические ошибки, F — pyflakes: неиспользуемые импорты и переменные, неопределённые имена
+select = ["E9", "F"]
+
+[lint.per-file-ignores]
+# alembic генерирует импорты, которые не всегда используются
+"alembic/versions/*" = ["F401"]

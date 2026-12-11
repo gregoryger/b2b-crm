@@ -5,10 +5,38 @@ from datetime import date
 from typing import Any
 
 from fastapi import HTTPException
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, func, select, union
 from sqlalchemy.orm import Session
 
 from app.models import CustomField, NumberSequence, SystemSetting
+
+# ---------- Поиск по подстроке ----------
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def contains(column, q: str):
+    """Поиск подстроки без учёта регистра. Символы % и _ из запроса ищутся буквально, а не как шаблон.
+
+    Выражение lower(column) LIKE '%…%' обслуживается trigram-индексами (pg_trgm, см. models/search.py).
+    NULL в колонке даёт «не найдено», поэтому coalesce не нужен (и помешал бы использовать индекс).
+    """
+    return func.lower(column).like(f"%{_escape_like(q.strip().lower())}%", escape="\\")
+
+
+def starts_with(column, q: str):
+    return column.like(f"{_escape_like(q.strip())}%", escape="\\")
+
+
+def id_in_any(id_column, *subqueries):
+    """id IN (подзапрос1 UNION подзапрос2 ...) вместо OR из условий.
+
+    Если среди условий OR есть «id IN (подзапрос)», PostgreSQL не может объединить индексы и перебирает
+    всю таблицу. Объединение подзапросов позволяет каждому из них использовать свой индекс.
+    """
+    return id_column.in_(union(*subqueries))
+
 
 # ---------- Пагинация ----------
 

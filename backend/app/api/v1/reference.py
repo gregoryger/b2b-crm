@@ -39,7 +39,7 @@ from app.schemas.reference import (
     StageOut,
 )
 from app.schemas.users import ApiKeyCreated, ApiKeyOut
-from app.services.common import DEFAULT_SETTINGS, get_setting, set_setting
+from app.services.common import DEFAULT_SETTINGS, contains, get_setting, set_setting
 from app.services.journal import audit
 from app.services.storage import get_storage, make_key
 
@@ -169,7 +169,7 @@ def products(q: str | None = None, active_only: bool = False, user: User = Depen
              db: Session = Depends(get_db)):
     stmt = select(Product).order_by(Product.category, Product.name)
     if q:
-        stmt = stmt.where(func.lower(Product.name).like(f"%{q.lower()}%"))
+        stmt = stmt.where(contains(Product.name, q))
     if active_only:
         stmt = stmt.where(Product.is_active.is_(True))
     return db.scalars(stmt).all()

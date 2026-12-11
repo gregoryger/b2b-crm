@@ -13,7 +13,7 @@ from app.models import Company, Contact, Deal, DealStageHistory, DictionaryItem,
 from app.schemas.common import Page
 from app.schemas.crm import BulkAssign, LeadConvert, LeadCreate, LeadOut, LeadReject, LeadUpdate
 from app.services import access
-from app.services.common import apply_sort, clean_custom_fields, ensure_inn, paginate
+from app.services.common import apply_sort, clean_custom_fields, contains, ensure_inn, paginate, starts_with
 from app.services.journal import apply_changes, audit, log_activity, log_field_changes
 from app.services.leads import register_lead
 from app.services.notify import notify
@@ -47,10 +47,9 @@ def list_leads(
 ):
     stmt = access.scope_leads(select(Lead).where(Lead.deleted_at.is_(None)), user)
     if q:
-        like = f"%{q.lower()}%"
-        conds = [func.lower(Lead.title).like(like), func.lower(func.coalesce(Lead.company_name, "")).like(like),
-                 func.lower(func.coalesce(Lead.contact_name, "")).like(like),
-                 func.lower(func.coalesce(Lead.email, "")).like(like), Lead.inn.like(f"{q}%")]
+        conds = [contains(Lead.title, q), contains(Lead.company_name, q),
+                 contains(Lead.contact_name, q),
+                 contains(Lead.email, q), starts_with(Lead.inn, q)]
         if (n := normalize_phone(q)) and len(n) >= 6:
             conds.append(Lead.phone_hash == phone_hash(q))
         stmt = stmt.where(or_(*conds))
