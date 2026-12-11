@@ -232,9 +232,7 @@ def invoice_pdf_view(invoice_id: int, download: bool = False, user: User = Depen
 @router.get("/acts", response_model=Page[ActOut])
 def list_acts(company_id: int | None = None, deal_id: int | None = None, page: int = 1, page_size: int = 25,
               user: User = Depends(require("finance.view")), db: Session = Depends(get_db)):
-    stmt = select(Act)
-    if user.role == "manager":
-        stmt = stmt.where(Act.invoice_id.in_(select(Invoice.id).where(Invoice.owner_id == user.id)))
+    stmt = access.scope_acts(select(Act), user)
     if company_id:
         stmt = stmt.where(Act.company_id == company_id)
     if deal_id:
@@ -295,9 +293,10 @@ def act_pdf_view(act_id: int, download: bool = False, user: User = Depends(requi
 def export_1c(date_from: date, date_to: date, only_new: bool = True, request: Request = None,
               user: User = Depends(require("finance.edit")), db: Session = Depends(get_db)):
     profile = get_setting(db, "company_profile")
-    inv_q = select(Invoice).where(Invoice.issued_at >= date_from, Invoice.issued_at <= date_to,
-                                  Invoice.status != "canceled")
-    act_q = select(Act).where(Act.act_date >= date_from, Act.act_date <= date_to)
+    # Менеджер выгружает только свои документы — как в списках счетов и актов
+    inv_q = access.scope_invoices(select(Invoice).where(Invoice.issued_at >= date_from, Invoice.issued_at <= date_to,
+                                                        Invoice.status != "canceled"), user)
+    act_q = access.scope_acts(select(Act).where(Act.act_date >= date_from, Act.act_date <= date_to), user)
     if only_new:
         inv_q = inv_q.where(Invoice.exported_1c_at.is_(None))
         act_q = act_q.where(Act.exported_1c_at.is_(None))

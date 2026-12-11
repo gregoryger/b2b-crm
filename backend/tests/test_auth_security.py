@@ -63,7 +63,7 @@ def test_two_factor_flow(client, admin):
     tok = client.post("/api/v1/auth/login", json={"email": "twofa@demo.ru", "password": "secret123"},
                       headers={"X-Real-IP": "10.4.0.1"}).json()["access_token"]
     h = {"Authorization": f"Bearer {tok}"}
-    secret = client.post("/api/v1/auth/me/2fa/setup", headers=h).json()["secret"]
+    secret = client.post("/api/v1/auth/me/2fa/setup", headers=h, json={"password": "secret123"}).json()["secret"]
     assert client.post("/api/v1/auth/me/2fa/enable", headers=h, json={"code": "000000"}).status_code == 400
     assert client.post("/api/v1/auth/me/2fa/enable", headers=h,
                        json={"code": pyotp.TOTP(secret).now()}).status_code == 200

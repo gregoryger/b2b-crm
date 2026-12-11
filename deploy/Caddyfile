@@ -1,0 +1,13 @@
+# HTTPS для CRM: Caddy сам получает и продлевает сертификат Let's Encrypt для домена DOMAIN.
+# Запуск: docker compose -f docker-compose.yml -f docker-compose.https.yml up -d
+# Требования: DNS-запись DOMAIN указывает на сервер, порты 80 и 443 открыты (80 нужен для выпуска сертификата).
+{$DOMAIN} {
+	# Тот же лимит, что и в nginx фронтенда (вложения, импорт)
+	request_body {
+		max_size 30MiB
+	}
+
+	# Caddy передаёт X-Forwarded-Proto: https (nginx фронтенда по нему добавляет HSTS)
+	# и заменяет X-Forwarded-For, присланный клиентом, на реальный адрес клиента.
+	reverse_proxy frontend:80
+}

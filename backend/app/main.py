@@ -23,10 +23,19 @@ from app.api.v1 import (
     users,
 )
 from app.core.config import settings
+from app.core.observability import (
+    ObservabilityMiddleware,
+    current_request_id,
+    metrics_response,
+    request_id_var,
+    setup_logging,
+    setup_sentry,
+)
 from app.core.ratelimit import RateLimitMiddleware
 from app.db.session import engine
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+setup_logging()
+setup_sentry("backend")
 log = logging.getLogger("crm")
 
 DESCRIPTION = """
@@ -60,7 +69,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["X-Request-ID"],
 )
+# Добавлен последним — значит, выполняется первым: request_id есть уже в логах лимитера и CORS
+app.add_middleware(ObservabilityMiddleware)
 
 
 @app.middleware("http")
@@ -103,8 +115,14 @@ async def validation_handler(request: Request, exc: RequestValidationError):
 
 @app.exception_handler(Exception)
 async def unhandled(request: Request, exc: Exception):
-    log.exception("Необработанная ошибка %s %s", request.method, request.url.path)
-    return JSONResponse({"detail": "Внутренняя ошибка сервера. Мы уже разбираемся."}, status_code=500)
+    rid = current_request_id(request)
+    token = request_id_var.set(rid)
+    try:
+        log.exception("Необработанная ошибка %s %s", request.method, request.url.path)
+    finally:
+        request_id_var.reset(token)
+    return JSONResponse({"detail": f"Внутренняя ошибка сервера. Мы уже разбираемся. Код обращения: {rid}",
+                         "request_id": rid}, status_code=500, headers={"X-Request-ID": rid})
 
 
 api = APIRouter(prefix="/api/v1")
@@ -112,6 +130,11 @@ for module in (auth, users, reference, companies, contacts, leads, deals, tasks,
                analytics, data, public):
     api.include_router(module.router)
 app.include_router(api)
+
+
+@app.get("/api/metrics", include_in_schema=False)
+def metrics(request: Request):
+    return metrics_response(request)
 
 
 @app.get("/api/health", tags=["Служебное"], summary="Проверка работоспособности (для мониторинга и балансировщика)")
