@@ -5,7 +5,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import Response
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user, require
@@ -149,6 +149,8 @@ def import_companies(
     for kind in ("industry", "region", "client_type"):
         dicts[kind] = {i.name.lower(): i.id for i in db.scalars(select(DictionaryItem).where(DictionaryItem.kind == kind))}
     managers = {u.email.lower(): u.id for u in db.scalars(select(User).where(User.is_active.is_(True)))}
+    if default_manager_id and default_manager_id not in managers.values():
+        raise HTTPException(422, "Ответственный по умолчанию не найден или заблокирован")
     manager_default = default_manager_id or user.id
     stats = {"created": 0, "updated": 0, "skipped": 0, "contacts": 0, "errors": []}
 
@@ -207,7 +209,11 @@ def import_companies(
             log_activity(db, type="created", title="Компания импортирована", object_type="company",
                          object_id=company.id, user=user, company_id=company.id)
             stats["created"] += 1
-        if rec.get("contact_name"):
+        if rec.get("contact_name") and existing is not None and db.scalar(
+                select(Contact.id).where(Contact.company_id == company.id, Contact.deleted_at.is_(None),
+                                         func.lower(Contact.full_name) == " ".join(rec["contact_name"].split()).lower())):
+            pass  # повторный импорт: такой контакт у компании уже есть — не дублируем
+        elif rec.get("contact_name"):
             parts = rec["contact_name"].split()
             last, first = (parts + ["—", "—"])[:2]
             middle = " ".join(parts[2:]) or None
