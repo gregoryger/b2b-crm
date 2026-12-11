@@ -106,6 +106,15 @@ class TotpCodeIn(BaseModel):
     code: str
 
 
+class TotpSetupIn(BaseModel):
+    password: str
+
+
+class TotpDisableIn(BaseModel):
+    code: str
+    password: str
+
+
 class NotificationOut(ORM):
     id: int
     kind: str

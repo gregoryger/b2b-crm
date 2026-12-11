@@ -35,6 +35,8 @@ from app.schemas.users import (
     RefreshIn,
     TokenOut,
     TotpCodeIn,
+    TotpDisableIn,
+    TotpSetupIn,
     TotpSetupOut,
     TwoFactorIn,
 )
@@ -263,8 +265,22 @@ def change_password(data: PasswordChange, request: Request, response: Response,
     return PasswordChanged(detail="Пароль изменён", access_token=tokens.access_token)
 
 
-@router.post("/me/2fa/setup", response_model=TotpSetupOut, summary="Начать подключение 2FA")
-def totp_setup(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def _confirm_password(db: Session, user: User, password: str, request: Request) -> None:
+    """Повторный ввод пароля для опасных действий: украденной сессии недостаточно, чтобы изменить 2FA.
+    Неверный пароль учитывается в блокировке так же, как при входе."""
+    if _is_locked(user):
+        raise HTTPException(status.HTTP_423_LOCKED, LOCKED_MESSAGE)
+    if not verify_password(password, user.password_hash):
+        _register_failure(user)
+        audit(db, user, "login_failed", "Неверный пароль при изменении 2FA", request=request)
+        db.commit()
+        raise HTTPException(400, "Неверный пароль")
+
+
+@router.post("/me/2fa/setup", response_model=TotpSetupOut, summary="Начать подключение 2FA (нужен пароль)")
+def totp_setup(data: TotpSetupIn, request: Request, user: User = Depends(get_current_user),
+               db: Session = Depends(get_db)):
+    _confirm_password(db, user, data.password, request)
     if user.totp_enabled:
         # Иначе укравший токен мог бы «перенастроить» 2FA и тем самым отключить её без кода
         raise HTTPException(400, "Двухфакторная аутентификация уже включена. Чтобы перенастроить её, "
@@ -292,9 +308,10 @@ def totp_enable(data: TotpCodeIn, request: Request, user: User = Depends(get_cur
     return {"detail": "Двухфакторная аутентификация включена"}
 
 
-@router.post("/me/2fa/disable", summary="Отключить 2FA")
-def totp_disable(data: TotpCodeIn, request: Request, user: User = Depends(get_current_user),
+@router.post("/me/2fa/disable", summary="Отключить 2FA (нужны пароль и код)")
+def totp_disable(data: TotpDisableIn, request: Request, user: User = Depends(get_current_user),
                  db: Session = Depends(get_db)):
+    _confirm_password(db, user, data.password, request)
     if user.totp_enabled and totp_match_counter(user.totp_secret, data.code, user.totp_last_counter) is None:
         raise HTTPException(400, "Неверный код")
     user.totp_enabled = False
